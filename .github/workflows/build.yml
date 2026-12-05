@@ -8,18 +8,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Theos
+      - name: Install Theos & SDK
         run: |
-          git clone --recursive https://github.com/theos/theos.git $HOME/theos
-          curl -LO https://github.com/theos/sdks/archive/master.zip
-          unzip master.zip
-          mv sdks-master/*.sdk $HOME/theos/sdks/
+          git clone --recursive --depth=1 https://github.com/theos/theos.git $HOME/theos
+          git clone --depth=1 https://github.com/theos/sdks.git $HOME/sdks_tmp
+          mv $HOME/sdks_tmp/*.sdk $HOME/theos/sdks/
 
       - name: Compile Tweak
         env:
           THEOS: /Users/runner/theos
         run: |
-          make package FINALPACKAGE=1
+          make
           find .theos -name "*.dylib" -exec cp {} ./ClawdAI_Bypass.dylib \;
 
       - name: Upload Dylib
