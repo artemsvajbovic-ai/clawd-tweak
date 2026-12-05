@@ -10,6 +10,7 @@ jobs:
 
       - name: Install Theos & SDK
         run: |
+          brew install ldid
           git clone --recursive --depth=1 https://github.com/theos/theos.git $HOME/theos
           git clone --depth=1 https://github.com/theos/sdks.git $HOME/sdks_tmp
           mv $HOME/sdks_tmp/*.sdk $HOME/theos/sdks/
