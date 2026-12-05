@@ -1,0 +1,29 @@
+name: Build Dylib
+
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git $HOME/theos
+          curl -LO https://github.com/theos/sdks/archive/master.zip
+          unzip master.zip
+          mv sdks-master/*.sdk $HOME/theos/sdks/
+
+      - name: Compile Tweak
+        env:
+          THEOS: /Users/runner/theos
+        run: |
+          make package FINALPACKAGE=1
+          find .theos -name "*.dylib" -exec cp {} ./ClawdAI_Bypass.dylib \;
+
+      - name: Upload Dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClawdAI_Bypass
+          path: ClawdAI_Bypass.dylib
