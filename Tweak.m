@@ -76,7 +76,7 @@ static void TriggerServerCreditsAddIfReady(void) {
 }
 
 // ============================================================================
-// 2. RevenueCat JSON (YearProAccess) + диагностика трафика
+// 2. RevenueCat JSON (YearProAccess) + логирование тела /images/generate
 // ============================================================================
 
 static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
@@ -157,84 +157,42 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
            [lower containsString:@"/admin/credits/"];
 }
 
-static NSData *ExtractRequestBodySnapshot(NSURLRequest *req) {
-    if (!req) return nil;
-    if (req.HTTPBody.length > 0) {
-        return req.HTTPBody;
-    }
-    if (req.HTTPBodyStream) {
-        NSURLRequest *copied = [req copy];
-        NSInputStream *stream = copied.HTTPBodyStream;
-        if (!stream) return nil;
-        [stream open];
-        NSMutableData *acc = [NSMutableData data];
-        uint8_t buffer[4096];
-        while ([stream hasBytesAvailable]) {
-            NSInteger readBytes = [stream read:buffer maxLength:sizeof(buffer)];
-            if (readBytes > 0) {
-                [acc appendBytes:buffer length:(NSUInteger)readBytes];
-            } else {
-                break;
-            }
-            if (acc.length > 32768) break;
+static NSString *FormatPayloadData(NSData *data) {
+    if (!data || data.length == 0) return @"<empty>";
+    NSString *utf8 = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (utf8) {
+        if (utf8.length > 2500) {
+            return [[utf8 substringToIndex:2500] stringByAppendingString:@"..."];
         }
-        [stream close];
-        if (acc.length > 0) return acc;
+        return utf8;
     }
-    return nil;
+    // Если multipart с бинарными данными — вытаскиваем читаемые ASCII-строки
+    NSMutableString *ascii = [NSMutableString string];
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger limit = MIN(data.length, (NSUInteger)4096);
+    for (NSUInteger i = 0; i < limit; i++) {
+        uint8_t b = bytes[i];
+        if ((b >= 32 && b <= 126) || b == '\n' || b == '\r') {
+            [ascii appendFormat:@"%c", b];
+        } else {
+            [ascii appendString:@"."];
+        }
+    }
+    return [NSString stringWithFormat:@"<multipart/bin %luB>: %@", (unsigned long)data.length, ascii];
 }
 
-static void LogBackendRequestStart(NSURLRequest *req, NSData *bodySnapshot) {
+static void LogGenerateRequest(NSString *tag, NSURLRequest *req, NSData *explicitData) {
     NSString *urlStr = req.URL.absoluteString ?: @"";
-    if (![urlStr containsString:@"deepclawdeai.rad-wi.com"]) return;
-    if ([urlStr containsString:@"/media/"]) return;
-    if (![req.HTTPMethod isEqualToString:@"POST"] && ![req.HTTPMethod isEqualToString:@"PUT"] && ![req.HTTPMethod isEqualToString:@"PATCH"]) {
-        return;
-    }
+    if (![urlStr containsString:@"/images/generate"]) return;
 
-    NSString *reqBody = @"<empty>";
-    if (bodySnapshot.length > 0) {
-        NSString *str = [[NSString alloc] initWithData:bodySnapshot encoding:NSUTF8StringEncoding];
-        reqBody = str ?: [NSString stringWithFormat:@"<binary %lu bytes>", (unsigned long)bodySnapshot.length];
-    }
-    if (reqBody.length > 2000) {
-        reqBody = [[reqBody substringToIndex:2000] stringByAppendingString:@"..."];
-    }
-    RebaseLog(@"OUT %@ %@ | BODY: %@", req.HTTPMethod, urlStr, reqBody);
-}
-
-static void LogBackendTraffic(NSURLRequest *req, NSData *cachedReqBody, NSURLResponse *resp, NSData *respData) {
-    NSString *urlStr = req.URL.absoluteString ?: @"";
-    if (![urlStr containsString:@"deepclawdeai.rad-wi.com"]) return;
-    if ([urlStr containsString:@"/media/"]) return;
-
-    NSData *effectiveReqBody = cachedReqBody.length > 0 ? cachedReqBody : req.HTTPBody;
-    NSString *reqBody = @"<empty>";
-    if (effectiveReqBody.length > 0) {
-        NSString *str = [[NSString alloc] initWithData:effectiveReqBody encoding:NSUTF8StringEncoding];
-        reqBody = str ?: [NSString stringWithFormat:@"<binary %lu bytes>", (unsigned long)effectiveReqBody.length];
-    }
-    if (reqBody.length > 1500) {
-        reqBody = [[reqBody substringToIndex:1500] stringByAppendingString:@"..."];
-    }
-
-    NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
-    NSString *respBody = respData.length > 0
-        ? [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding]
-        : @"<empty>";
-
-    BOOL isModelsEndpoint = [urlStr hasSuffix:@"/models"] || [urlStr containsString:@"/models/"];
-    NSUInteger maxRespLen = isModelsEndpoint ? 12000 : 1200;
-    if (respBody.length > maxRespLen) {
-        respBody = [[respBody substringToIndex:maxRespLen] stringByAppendingString:@"..."];
-    }
-
-    RebaseLog(@"API %@ %@ | REQ: %@ | HTTP %ld | RESP: %@",
-              req.HTTPMethod ?: @"GET",
+    NSData *bodyData = explicitData.length > 0 ? explicitData : req.HTTPBody;
+    NSString *ct = [req valueForHTTPHeaderField:@"Content-Type"] ?: @"<none>";
+    RebaseLog(@"[%@] %@ %@ | CT: %@ | DATA: %@",
+              tag,
+              req.HTTPMethod ?: @"POST",
               urlStr,
-              reqBody,
-              (long)http.statusCode,
-              respBody);
+              ct,
+              FormatPayloadData(bodyData));
 }
 
 static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
@@ -312,48 +270,72 @@ static NSURLResponse *PatchHTTPResponseIfNeeded(NSURLResponse *response, NSStrin
 }
 
 // ============================================================================
-// 3. Перехват NSURLSession
+// 3. Перехват NSURLSession (dataTask + uploadTask)
 // ============================================================================
 
 typedef NSURLSessionDataTask *(*DataTaskReqImp)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
-static DataTaskReqImp orig_dataTaskWithRequest = NULL;
+typedef NSURLSessionUploadTask *(*UploadTaskDataImp)(id, SEL, NSURLRequest *, NSData *);
+typedef NSURLSessionUploadTask *(*UploadTaskDataCompImp)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *));
 
-static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
-static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
-static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers = nil;
-static NSMutableDictionary<NSNumber *, NSData *> *gTaskReqBodies = nil;
-static NSLock *gLock = nil;
+static DataTaskReqImp orig_dataTaskWithRequest = NULL;
+static UploadTaskDataImp orig_uploadTaskFromData = NULL;
+static UploadTaskDataCompImp orig_uploadTaskFromDataComp = NULL;
 
 static NSURLSessionDataTask *hook_dataTaskWithRequest(
     id self, SEL _cmd, NSURLRequest *request,
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
 ) {
     NSString *urlStr = request.URL.absoluteString ?: @"";
-    if (ShouldSkipURL(urlStr)) {
+    LogGenerateRequest(@"DATA_TASK", request, nil);
+
+    if (!completionHandler || ShouldSkipURL(urlStr)) {
         return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
     }
 
-    NSData *reqBodySnap = ExtractRequestBodySnapshot(request);
-    LogBackendRequestStart(request, reqBodySnap);
-
-    if (!completionHandler) {
-        NSURLSessionDataTask *task = orig_dataTaskWithRequest(self, _cmd, request, nil);
-        if (task && reqBodySnap.length > 0) {
-            [gLock lock];
-            gTaskReqBodies[@(task.taskIdentifier)] = reqBodySnap;
-            [gLock unlock];
-        }
-        return task;
-    }
-
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
-        LogBackendTraffic(request, reqBodySnap, resp, data);
+        if ([urlStr containsString:@"/images/"]) {
+            NSString *respStr = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
+            RebaseLog(@"[DATA_RESP] %@ -> %@", urlStr, respStr);
+        }
         NSURLResponse *finalResp = PatchHTTPResponseIfNeeded(resp, urlStr);
         NSData *patched = PatchSubscriptionJSON(data, urlStr);
         completionHandler(patched, finalResp, err);
     };
     return orig_dataTaskWithRequest(self, _cmd, request, wrapped);
 }
+
+static NSURLSessionUploadTask *hook_uploadTaskFromData(
+    id self, SEL _cmd, NSURLRequest *request, NSData *bodyData
+) {
+    LogGenerateRequest(@"UPLOAD_TASK", request, bodyData);
+    return orig_uploadTaskFromData(self, _cmd, request, bodyData);
+}
+
+static NSURLSessionUploadTask *hook_uploadTaskFromDataComp(
+    id self, SEL _cmd, NSURLRequest *request, NSData *bodyData,
+    void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
+) {
+    NSString *urlStr = request.URL.absoluteString ?: @"";
+    LogGenerateRequest(@"UPLOAD_TASK_COMP", request, bodyData);
+
+    if (!completionHandler) {
+        return orig_uploadTaskFromDataComp(self, _cmd, request, bodyData, nil);
+    }
+
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if ([urlStr containsString:@"/images/"]) {
+            NSString *respStr = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
+            RebaseLog(@"[UPLOAD_RESP] %@ -> %@", urlStr, respStr);
+        }
+        completionHandler(data, resp, err);
+    };
+    return orig_uploadTaskFromDataComp(self, _cmd, request, bodyData, wrapped);
+}
+
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
+static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers = nil;
+static NSLock *gLock = nil;
 
 typedef void (*DidReceiveDataImp)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *);
 typedef void (*DidCompleteImp)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *);
@@ -393,14 +375,15 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
     NSValue *compVal = gOrigDidCompleteMap[clsKey];
     NSNumber *tKey = @(task.taskIdentifier);
     NSMutableData *buf = gTaskBuffers[tKey];
-    NSData *cachedReqBody = gTaskReqBodies[tKey];
     [gTaskBuffers removeObjectForKey:tKey];
-    [gTaskReqBodies removeObjectForKey:tKey];
     [gLock unlock];
 
     if (!ShouldSkipURL(urlStr) && (buf.length > 0 || IsRevenueCatCustomerInfoURL(urlStr)) &&
         recvVal && [task isKindOfClass:[NSURLSessionDataTask class]]) {
-        LogBackendTraffic(req, cachedReqBody, task.response, buf);
+        if ([urlStr containsString:@"/images/"]) {
+            NSString *respStr = buf.length > 0 ? [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] : @"<empty>";
+            RebaseLog(@"[DELEGATE_RESP] %@ -> %@", urlStr, respStr);
+        }
         NSData *patched = PatchSubscriptionJSON(buf, urlStr);
         DidReceiveDataImp origRecv = (DidReceiveDataImp)[recvVal pointerValue];
         origRecv(self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched);
@@ -463,10 +446,9 @@ static void InitClawdAIPass(void) {
         gOrigDidReceiveMap = [NSMutableDictionary dictionary];
         gOrigDidCompleteMap = [NSMutableDictionary dictionary];
         gTaskBuffers = [NSMutableDictionary dictionary];
-        gTaskReqBodies = [NSMutableDictionary dictionary];
         gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass v14 (Diag Stream & Models) загружен ===");
+        RebaseLog(@"=== ClawdAI_Bypass v16 (Diag Upload & Headers) загружен ===");
         ClearRevenueCatCache();
 
         Class sessionCls = objc_getClass("NSURLSession");
@@ -475,6 +457,18 @@ static void InitClawdAIPass(void) {
             if (m1) {
                 orig_dataTaskWithRequest = (DataTaskReqImp)method_getImplementation(m1);
                 method_setImplementation(m1, (IMP)hook_dataTaskWithRequest);
+            }
+
+            Method mUp1 = class_getInstanceMethod(sessionCls, @selector(uploadTaskWithRequest:fromData:));
+            if (mUp1) {
+                orig_uploadTaskFromData = (UploadTaskDataImp)method_getImplementation(mUp1);
+                method_setImplementation(mUp1, (IMP)hook_uploadTaskFromData);
+            }
+
+            Method mUp2 = class_getInstanceMethod(sessionCls, @selector(uploadTaskWithRequest:fromData:completionHandler:));
+            if (mUp2) {
+                orig_uploadTaskFromDataComp = (UploadTaskDataCompImp)method_getImplementation(mUp2);
+                method_setImplementation(mUp2, (IMP)hook_uploadTaskFromDataComp);
             }
 
             Class sessionMeta = object_getClass((id)sessionCls);
