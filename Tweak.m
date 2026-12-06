@@ -33,14 +33,36 @@ static void RebaseLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// 1. Точное определение URL RevenueCat (БЕЗ поломки /offerings!)
+// 1. Отключение VerificationResult.failed в RCPurchases
+// ============================================================================
+
+static void SwizzlePurchasesConfigure(void) {
+    Class rcPurchases = objc_getClass("RCPurchases");
+    if (!rcPurchases) {
+        RebaseLog(@"RCPurchases не найден");
+        return;
+    }
+    Class meta = object_getClass((id)rcPurchases);
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(meta, &count);
+    for (unsigned int i = 0; i < count; i++) {
+        SEL sel = method_getName(methods[i]);
+        NSString *sName = NSStringFromSelector(sel);
+        if ([sName hasPrefix:@"configureWith"]) {
+            RebaseLog(@"Найден метод инициализации RC: +%@", sName);
+        }
+    }
+    if (methods) free(methods);
+}
+
+// ============================================================================
+// 2. Генерация ответа RevenueCat
 // ============================================================================
 
 static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
     if (!urlStr) return NO;
     NSString *lower = [urlStr lowercaseString];
     if (![lower containsString:@"revenuecat.com"]) return NO;
-    // НИКОГДА не трогаем /offerings, /products, /health
     if ([lower containsString:@"/offerings"] || [lower containsString:@"/products"]) {
         return NO;
     }
@@ -52,13 +74,9 @@ static NSString *ExtractUserIDFromRCURL(NSString *urlStr) {
     if (r.location == NSNotFound) return nil;
     NSString *tail = [urlStr substringFromIndex:r.location + r.length];
     NSRange slash = [tail rangeOfString:@"/"];
-    if (slash.location != NSNotFound) {
-        tail = [tail substringToIndex:slash.location];
-    }
+    if (slash.location != NSNotFound) tail = [tail substringToIndex:slash.location];
     NSRange q = [tail rangeOfString:@"?"];
-    if (q.location != NSNotFound) {
-        tail = [tail substringToIndex:q.location];
-    }
+    if (q.location != NSNotFound) tail = [tail substringToIndex:q.location];
     NSString *decoded = [tail stringByRemovingPercentEncoding] ?: tail;
     if (decoded.length == 0 || [decoded isEqualToString:@"identify"]) return nil;
     return decoded;
@@ -122,7 +140,8 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
            [lower containsString:@"crashlytics"] ||
            [lower containsString:@"app-measurement.com"] ||
            [lower containsString:@"firebaselogging"] ||
-           [lower containsString:@"/media/"];
+           [lower containsString:@"/media/"] ||
+           [lower containsString:@"/models"];
 }
 
 static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
@@ -144,15 +163,16 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
         root[@"subscriber"] = BuildFakeSubscriberDict(origDict[@"subscriber"], urlStr);
 
         NSData *patched = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-        RebaseLog(@"RC CUSTOMERINFO PATCH -> %@ (uid=%@)", urlStr, root[@"subscriber"][@"original_app_user_id"]);
+        RebaseLog(@"RC CUSTOMERINFO PATCH -> %@", urlStr);
         return patched ?: originalData;
     }
 
     if (!originalData || originalData.length == 0) return originalData;
 
-    // Не спамим списком моделей в лог
-    if ([urlStr containsString:@"/models"]) {
-        return originalData;
+    NSString *raw = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
+    if (raw) {
+        NSString *preview = raw.length > 700 ? [[raw substringToIndex:700] stringByAppendingString:@"..."] : raw;
+        RebaseLog(@"HTTP BODY [%@]: %@", urlStr, preview);
     }
 
     NSError *jsonErr = nil;
@@ -189,11 +209,8 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
         }
     }
 
-    NSString *raw = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
-    if (raw.length > 800) raw = [[raw substringToIndex:800] stringByAppendingString:@"..."];
-    RebaseLog(@"API [%@] (mod=%d): %@", urlStr, modified, raw);
-
     if (!modified) return originalData;
+    RebaseLog(@"API JSON MODIFIED -> %@", urlStr);
     NSData *newData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
     return newData ?: originalData;
 }
@@ -203,7 +220,6 @@ static NSURLResponse *PatchHTTPResponseIfNeeded(NSURLResponse *response, NSStrin
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
         NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
         if (httpResp.statusCode >= 400 && httpResp.URL) {
-            RebaseLog(@"HTTP %ld -> 200 для %@", (long)httpResp.statusCode, urlStr);
             return [[NSHTTPURLResponse alloc] initWithURL:httpResp.URL
                                                statusCode:200
                                               HTTPVersion:@"HTTP/1.1"
@@ -214,7 +230,7 @@ static NSURLResponse *PatchHTTPResponseIfNeeded(NSURLResponse *response, NSStrin
 }
 
 // ============================================================================
-// 2. Перехват NSURLSession
+// 3. Перехват NSURLSession
 // ============================================================================
 
 typedef NSURLSessionDataTask *(*DataTaskReqImp)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
@@ -225,6 +241,9 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
 ) {
     NSString *urlStr = request.URL.absoluteString ?: @"";
+    if (!ShouldSkipURL(urlStr)) {
+        RebaseLog(@"REQ (block) %@ %@", request.HTTPMethod ?: @"GET", urlStr);
+    }
     if (!completionHandler || ShouldSkipURL(urlStr)) {
         return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
     }
@@ -294,6 +313,10 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
     NSString *urlStr = task.currentRequest.URL.absoluteString ?: task.originalRequest.URL.absoluteString ?: @"";
     NSString *clsKey = NSStringFromClass(object_getClass(self));
 
+    if (!ShouldSkipURL(urlStr)) {
+        RebaseLog(@"REQ (delegate:%@) %@ %@", clsKey, task.currentRequest.HTTPMethod ?: @"GET", urlStr);
+    }
+
     [gLock lock];
     NSValue *recvVal = gOrigDidReceiveMap[clsKey];
     NSValue *compVal = gOrigDidCompleteMap[clsKey];
@@ -350,33 +373,39 @@ static NSURLSession *hook_sessionWithConfig(
 }
 
 // ============================================================================
-// 3. Трассировка Clawd_AI.SubscriptionSyncService и очистка кэша
+// 4. Трассировка SubscriptionSyncService + UserDefaults
 // ============================================================================
 
 typedef void (*SubSyncImp)(id, SEL, id, id);
 static SubSyncImp orig_receivedUpdatedCustomerInfo = NULL;
 
 static void hook_receivedUpdatedCustomerInfo(id self, SEL _cmd, id purchases, id customerInfo) {
-    RebaseLog(@"SubscriptionSyncService получил CustomerInfo: %@", customerInfo);
+    RebaseLog(@"SubscriptionSyncService вызван! CustomerInfo=%@", customerInfo);
     if (orig_receivedUpdatedCustomerInfo) {
         orig_receivedUpdatedCustomerInfo(self, _cmd, purchases, customerInfo);
     }
+
+    // Сразу после отработки логируем UserDefaults приложения, чтобы увидеть флаг Pro
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSDictionary *defs = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+        for (NSString *k in defs.allKeys) {
+            if (![k hasPrefix:@"Apple"] && ![k hasPrefix:@"NS"] && ![k hasPrefix:@"AK"] &&
+                ![k hasPrefix:@"WebKit"] && ![k hasPrefix:@"com.apple"] && ![k hasPrefix:@"com.google"]) {
+                RebaseLog(@"UD[%@] = %@", k, defs[k]);
+            }
+        }
+    });
 }
 
 static void ClearRevenueCatCache(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSDictionary *dict = [defaults dictionaryRepresentation];
-    NSUInteger removed = 0;
     for (NSString *key in dict.allKeys) {
         if ([key containsString:@"revenuecat"] || [key containsString:@"RevenueCat"]) {
             [defaults removeObjectForKey:key];
-            removed++;
         }
     }
-    if (removed > 0) {
-        [defaults synchronize];
-        RebaseLog(@"Очищено %lu ключей кэша RevenueCat", (unsigned long)removed);
-    }
+    [defaults synchronize];
 }
 
 __attribute__((constructor))
@@ -387,8 +416,9 @@ static void InitClawdAIPass(void) {
         gTaskBuffers = [NSMutableDictionary dictionary];
         gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass v4 загружен ===");
+        RebaseLog(@"=== ClawdAI_Bypass v5 загружен ===");
         ClearRevenueCatCache();
+        SwizzlePurchasesConfigure();
 
         Class syncCls = objc_getClass("Clawd_AI.SubscriptionSyncService");
         if (syncCls) {
@@ -396,7 +426,6 @@ static void InitClawdAIPass(void) {
             if (mSync) {
                 orig_receivedUpdatedCustomerInfo = (SubSyncImp)method_getImplementation(mSync);
                 method_setImplementation(mSync, (IMP)hook_receivedUpdatedCustomerInfo);
-                RebaseLog(@"Hooked SubscriptionSyncService.purchases:receivedUpdatedCustomerInfo:");
             }
         }
 
