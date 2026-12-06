@@ -40,21 +40,31 @@ static void RebaseLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// 1. Пополнение кредитов на сервере через /admin/credits/add
+// 1. Аккуратное однократное пополнение кредитов для нового user_id
 // ============================================================================
 
 static NSString *gSavedUserID = nil;
-static BOOL gCreditsAdded = NO;
+static BOOL gCreditsRequestInFlight = NO;
 
-static void TriggerServerCreditsAddIfReady(void) {
-    if (gCreditsAdded) return;
+static void TriggerServerCreditsAddIfNeeded(NSNumber *currentCredits) {
+    if (gCreditsRequestInFlight) return;
     if (gSavedUserID.length == 0) {
         NSString *udUid = [[NSUserDefaults standardUserDefaults] stringForKey:@"clawd_user_id"];
         if (udUid.length > 0) gSavedUserID = udUid;
     }
     if (gSavedUserID.length == 0) return;
 
-    gCreditsAdded = YES;
+    // Не накручиваем повторно, если у аккаунта уже достаточно кредитов (> 500)
+    if (currentCredits != nil && [currentCredits integerValue] > 500) {
+        return;
+    }
+
+    NSString *doneKey = [NSString stringWithFormat:@"rebase_seeded_%@", gSavedUserID];
+    if (currentCredits == nil && [[NSUserDefaults standardUserDefaults] boolForKey:doneKey]) {
+        return;
+    }
+
+    gCreditsRequestInFlight = YES;
     NSURL *url = [NSURL URLWithString:@"https://deepclawdeai.rad-wi.com/admin/credits/add"];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
@@ -63,30 +73,38 @@ static void TriggerServerCreditsAddIfReady(void) {
 
     NSDictionary *payload = @{
         @"user_id": gSavedUserID,
-        @"amount": @15000
+        @"amount": @3000
     };
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
 
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        gCreditsRequestInFlight = NO;
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+        if (http.statusCode == 200) {
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:doneKey];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        }
         NSString *body = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
-        RebaseLog(@"CREDITS ADDED -> HTTP %ld: %@", (long)http.statusCode, body);
+        RebaseLog(@"CREDITS SEED (%@) -> HTTP %ld: %@", gSavedUserID, (long)http.statusCode, body);
     }];
     [task resume];
 }
 
 // ============================================================================
-// 2. RevenueCat JSON (YearProAccess) + логирование тела /images/generate
+// 2. RevenueCat JSON (YearProAccess) + патч ответа бэкенда
 // ============================================================================
 
 static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
     if (!urlStr) return NO;
     NSString *lower = [urlStr lowercaseString];
     if (![lower containsString:@"revenuecat.com"]) return NO;
-    if ([lower containsString:@"/offerings"] || [lower containsString:@"/products"] || [lower containsString:@"/product_entitlement_mapping"]) {
+    if ([lower containsString:@"/offerings"] ||
+        [lower containsString:@"/products"] ||
+        [lower containsString:@"/product_entitlement_mapping"] ||
+        [lower containsString:@"/receipts"]) {
         return NO;
     }
-    return [lower containsString:@"/subscribers"] || [lower containsString:@"/receipts"];
+    return [lower containsString:@"/subscribers"];
 }
 
 static NSString *ExtractUserIDFromRCURL(NSString *urlStr) {
@@ -157,44 +175,6 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
            [lower containsString:@"/admin/credits/"];
 }
 
-static NSString *FormatPayloadData(NSData *data) {
-    if (!data || data.length == 0) return @"<empty>";
-    NSString *utf8 = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (utf8) {
-        if (utf8.length > 2500) {
-            return [[utf8 substringToIndex:2500] stringByAppendingString:@"..."];
-        }
-        return utf8;
-    }
-    // Если multipart с бинарными данными — вытаскиваем читаемые ASCII-строки
-    NSMutableString *ascii = [NSMutableString string];
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    NSUInteger limit = MIN(data.length, (NSUInteger)4096);
-    for (NSUInteger i = 0; i < limit; i++) {
-        uint8_t b = bytes[i];
-        if ((b >= 32 && b <= 126) || b == '\n' || b == '\r') {
-            [ascii appendFormat:@"%c", b];
-        } else {
-            [ascii appendString:@"."];
-        }
-    }
-    return [NSString stringWithFormat:@"<multipart/bin %luB>: %@", (unsigned long)data.length, ascii];
-}
-
-static void LogGenerateRequest(NSString *tag, NSURLRequest *req, NSData *explicitData) {
-    NSString *urlStr = req.URL.absoluteString ?: @"";
-    if (![urlStr containsString:@"/images/generate"]) return;
-
-    NSData *bodyData = explicitData.length > 0 ? explicitData : req.HTTPBody;
-    NSString *ct = [req valueForHTTPHeaderField:@"Content-Type"] ?: @"<none>";
-    RebaseLog(@"[%@] %@ %@ | CT: %@ | DATA: %@",
-              tag,
-              req.HTTPMethod ?: @"POST",
-              urlStr,
-              ct,
-              FormatPayloadData(bodyData));
-}
-
 static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
     if (ShouldSkipURL(urlStr)) return originalData;
 
@@ -230,10 +210,22 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
     NSMutableDictionary *root = (NSMutableDictionary *)parsed;
     if ([root[@"user_id"] isKindOfClass:[NSString class]]) {
         gSavedUserID = root[@"user_id"];
-        TriggerServerCreditsAddIfReady();
+        NSNumber *credits = [root[@"image_credits"] isKindOfClass:[NSNumber class]] ? root[@"image_credits"] : nil;
+        TriggerServerCreditsAddIfNeeded(credits);
     }
 
     BOOL modified = NO;
+    for (NSString *sectionKey in @[@"chat", @"image"]) {
+        if ([root[sectionKey] isKindOfClass:[NSMutableArray class]]) {
+            for (id item in (NSMutableArray *)root[sectionKey]) {
+                if ([item isKindOfClass:[NSMutableDictionary class]] && [item[@"is_pro"] isKindOfClass:[NSNumber class]]) {
+                    item[@"is_pro"] = @NO;
+                    modified = YES;
+                }
+            }
+        }
+    }
+
     if ([root[@"is_pro"] isKindOfClass:[NSNumber class]]) {
         root[@"is_pro"] = @YES;
         modified = YES;
@@ -270,66 +262,27 @@ static NSURLResponse *PatchHTTPResponseIfNeeded(NSURLResponse *response, NSStrin
 }
 
 // ============================================================================
-// 3. Перехват NSURLSession (dataTask + uploadTask)
+// 3. Перехват NSURLSession
 // ============================================================================
 
 typedef NSURLSessionDataTask *(*DataTaskReqImp)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
-typedef NSURLSessionUploadTask *(*UploadTaskDataImp)(id, SEL, NSURLRequest *, NSData *);
-typedef NSURLSessionUploadTask *(*UploadTaskDataCompImp)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *));
-
 static DataTaskReqImp orig_dataTaskWithRequest = NULL;
-static UploadTaskDataImp orig_uploadTaskFromData = NULL;
-static UploadTaskDataCompImp orig_uploadTaskFromDataComp = NULL;
 
 static NSURLSessionDataTask *hook_dataTaskWithRequest(
     id self, SEL _cmd, NSURLRequest *request,
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
 ) {
     NSString *urlStr = request.URL.absoluteString ?: @"";
-    LogGenerateRequest(@"DATA_TASK", request, nil);
-
     if (!completionHandler || ShouldSkipURL(urlStr)) {
         return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
     }
 
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if ([urlStr containsString:@"/images/"]) {
-            NSString *respStr = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
-            RebaseLog(@"[DATA_RESP] %@ -> %@", urlStr, respStr);
-        }
         NSURLResponse *finalResp = PatchHTTPResponseIfNeeded(resp, urlStr);
         NSData *patched = PatchSubscriptionJSON(data, urlStr);
         completionHandler(patched, finalResp, err);
     };
     return orig_dataTaskWithRequest(self, _cmd, request, wrapped);
-}
-
-static NSURLSessionUploadTask *hook_uploadTaskFromData(
-    id self, SEL _cmd, NSURLRequest *request, NSData *bodyData
-) {
-    LogGenerateRequest(@"UPLOAD_TASK", request, bodyData);
-    return orig_uploadTaskFromData(self, _cmd, request, bodyData);
-}
-
-static NSURLSessionUploadTask *hook_uploadTaskFromDataComp(
-    id self, SEL _cmd, NSURLRequest *request, NSData *bodyData,
-    void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
-) {
-    NSString *urlStr = request.URL.absoluteString ?: @"";
-    LogGenerateRequest(@"UPLOAD_TASK_COMP", request, bodyData);
-
-    if (!completionHandler) {
-        return orig_uploadTaskFromDataComp(self, _cmd, request, bodyData, nil);
-    }
-
-    void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if ([urlStr containsString:@"/images/"]) {
-            NSString *respStr = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
-            RebaseLog(@"[UPLOAD_RESP] %@ -> %@", urlStr, respStr);
-        }
-        completionHandler(data, resp, err);
-    };
-    return orig_uploadTaskFromDataComp(self, _cmd, request, bodyData, wrapped);
 }
 
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
@@ -380,10 +333,6 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
 
     if (!ShouldSkipURL(urlStr) && (buf.length > 0 || IsRevenueCatCustomerInfoURL(urlStr)) &&
         recvVal && [task isKindOfClass:[NSURLSessionDataTask class]]) {
-        if ([urlStr containsString:@"/images/"]) {
-            NSString *respStr = buf.length > 0 ? [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] : @"<empty>";
-            RebaseLog(@"[DELEGATE_RESP] %@ -> %@", urlStr, respStr);
-        }
         NSData *patched = PatchSubscriptionJSON(buf, urlStr);
         DidReceiveDataImp origRecv = (DidReceiveDataImp)[recvVal pointerValue];
         origRecv(self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched);
@@ -448,7 +397,7 @@ static void InitClawdAIPass(void) {
         gTaskBuffers = [NSMutableDictionary dictionary];
         gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass v16 (Diag Upload & Headers) загружен ===");
+        RebaseLog(@"=== ClawdAI_Bypass v17 (Safe Account) загружен ===");
         ClearRevenueCatCache();
 
         Class sessionCls = objc_getClass("NSURLSession");
@@ -459,18 +408,6 @@ static void InitClawdAIPass(void) {
                 method_setImplementation(m1, (IMP)hook_dataTaskWithRequest);
             }
 
-            Method mUp1 = class_getInstanceMethod(sessionCls, @selector(uploadTaskWithRequest:fromData:));
-            if (mUp1) {
-                orig_uploadTaskFromData = (UploadTaskDataImp)method_getImplementation(mUp1);
-                method_setImplementation(mUp1, (IMP)hook_uploadTaskFromData);
-            }
-
-            Method mUp2 = class_getInstanceMethod(sessionCls, @selector(uploadTaskWithRequest:fromData:completionHandler:));
-            if (mUp2) {
-                orig_uploadTaskFromDataComp = (UploadTaskDataCompImp)method_getImplementation(mUp2);
-                method_setImplementation(mUp2, (IMP)hook_uploadTaskFromDataComp);
-            }
-
             Class sessionMeta = object_getClass((id)sessionCls);
             Method m3 = class_getClassMethod(sessionMeta, @selector(sessionWithConfiguration:delegate:delegateQueue:));
             if (m3) {
@@ -478,9 +415,5 @@ static void InitClawdAIPass(void) {
                 method_setImplementation(m3, (IMP)hook_sessionWithConfig);
             }
         }
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            TriggerServerCreditsAddIfReady();
-        });
     }
 }
