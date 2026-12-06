@@ -1,6 +1,9 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
+static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers;
+static NSLock *gBufferLock;
+
 static void AppendImageLog(NSString *entry) {
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *logPath = [paths.firstObject stringByAppendingPathComponent:@"images_debug.log"];
@@ -21,44 +24,84 @@ static void AppendImageLog(NSString *entry) {
     }
 }
 
-@implementation NSURLSession (ImageDebugLog)
+@implementation NSObject (DelegateSniffer)
 
 + (void)load {
-    AppendImageLog(@"=== DYLIB LOADED ===");
+    gTaskBuffers = [NSMutableDictionary dictionary];
+    gBufferLock = [[NSLock alloc] init];
+    AppendImageLog(@"=== DELEGATE BODY SNIFFER LOADED ===");
+    
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class cls = [NSURLSession class];
-        
-        // 1. Вариант с completionHandler
-        Method m1 = class_getInstanceMethod(cls, @selector(dataTaskWithRequest:completionHandler:));
-        Method s1 = class_getInstanceMethod(cls, @selector(dbg_dataTaskWithRequest:completionHandler:));
-        if (m1 && s1) method_exchangeImplementations(m1, s1);
-        
-        // 2. Вариант для Swift async/await и делегатов (Alamofire / URLSessionDataDelegate)
-        Method m2 = class_getInstanceMethod(cls, @selector(dataTaskWithRequest:));
-        Method s2 = class_getInstanceMethod(cls, @selector(dbg_dataTaskWithRequest:));
-        if (m2 && s2) method_exchangeImplementations(m2, s2);
+        // Перехватываем создание session с делегатом, чтобы обернуть класс делегата
+        Class sessionCls = [NSURLSession class];
+        SEL origSel = @selector(sessionWithConfiguration:delegate:delegateQueue:);
+        SEL swizSel = @selector(dbg_sessionWithConfiguration:delegate:delegateQueue:);
+        Method m = class_getClassMethod(sessionCls, origSel);
+        Method s = class_getClassMethod(sessionCls, swizSel);
+        if (m && s) method_exchangeImplementations(m, s);
     });
 }
 
-- (NSURLSessionDataTask *)dbg_dataTaskWithRequest:(NSURLRequest *)request {
-    NSString *urlStr = request.URL.absoluteString ?: @"<nil>";
-    AppendImageLog([NSString stringWithFormat:@"DELEGATE REQ %@ %@", request.HTTPMethod, urlStr]);
-    return [self dbg_dataTaskWithRequest:request];
-}
-
-- (NSURLSessionDataTask *)dbg_dataTaskWithRequest:(NSURLRequest *)request
-                                completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    NSString *urlStr = request.URL.absoluteString ?: @"<nil>";
-    AppendImageLog([NSString stringWithFormat:@"BLOCK REQ %@ %@", request.HTTPMethod, urlStr]);
-    
-    void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSInteger code = [(NSHTTPURLResponse *)response statusCode];
-        NSString *body = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<no data>";
-        AppendImageLog([NSString stringWithFormat:@"RES [%ld] %@ -> %@", (long)code, urlStr, body]);
-        if (completionHandler) completionHandler(data, response, error);
-    };
-    return [self dbg_dataTaskWithRequest:request completionHandler:wrapped];
++ (NSURLSession *)dbg_sessionWithConfiguration:(NSURLSessionConfiguration *)config
+                                      delegate:(id<NSURLSessionDelegate>)delegate
+                                 delegateQueue:(NSOperationQueue *)queue {
+    if (delegate) {
+        Class delCls = [delegate class];
+        static NSMutableSet *hookedClasses;
+        static dispatch_once_t onceSet;
+        dispatch_once(&onceSet, ^{ hookedClasses = [NSMutableSet set]; });
+        
+        NSString *clsName = NSStringFromClass(delCls);
+        if (![hookedClasses containsObject:clsName]) {
+            [hookedClasses addObject:clsName];
+            
+            SEL dataSel = @selector(URLSession:dataTask:didReceiveData:);
+            if ([delCls instancesRespondToSelector:dataSel]) {
+                Method origData = class_getInstanceMethod(delCls, dataSel);
+                IMP origDataIMP = method_getImplementation(origData);
+                
+                id dataBlock = ^(id selfObj, NSURLSession *session, NSURLSessionDataTask *task, NSData *data) {
+                    NSString *urlStr = task.currentRequest.URL.absoluteString ?: @"";
+                    if ([urlStr containsString:@"/images/"]) {
+                        [gBufferLock lock];
+                        NSMutableData *buf = gTaskBuffers[@(task.taskIdentifier)];
+                        if (!buf) {
+                            buf = [NSMutableData data];
+                            gTaskBuffers[@(task.taskIdentifier)] = buf;
+                        }
+                        [buf appendData:data];
+                        [gBufferLock unlock];
+                    }
+                    ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origDataIMP)(selfObj, dataSel, session, task, data);
+                };
+                method_setImplementation(origData, imp_implementationWithBlock(dataBlock));
+            }
+            
+            SEL compSel = @selector(URLSession:task:didCompleteWithError:);
+            if ([delCls instancesRespondToSelector:compSel]) {
+                Method origComp = class_getInstanceMethod(delCls, compSel);
+                IMP origCompIMP = method_getImplementation(origComp);
+                
+                id compBlock = ^(id selfObj, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
+                    NSString *urlStr = task.currentRequest.URL.absoluteString ?: @"";
+                    if ([urlStr containsString:@"/images/"]) {
+                        [gBufferLock lock];
+                        NSMutableData *buf = gTaskBuffers[@(task.taskIdentifier)];
+                        [gTaskBuffers removeObjectForKey:@(task.taskIdentifier)];
+                        [gBufferLock unlock];
+                        
+                        NSInteger code = [(NSHTTPURLResponse *)task.response statusCode];
+                        NSString *json = buf ? [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] : @"<empty>";
+                        AppendImageLog([NSString stringWithFormat:@"IMG RES [%ld] %@\nJSON: %@", (long)code, urlStr, json]);
+                    }
+                    ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *))origCompIMP)(selfObj, compSel, session, task, error);
+                };
+                method_setImplementation(origComp, imp_implementationWithBlock(compBlock));
+            }
+        }
+    }
+    return [self dbg_sessionWithConfiguration:config delegate:delegate delegateQueue:queue];
 }
 
 @end
