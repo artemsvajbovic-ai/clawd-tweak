@@ -40,29 +40,21 @@ static void RebaseLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// 1. Аккуратное однократное пополнение кредитов для нового user_id
+// 1. Умное автопополнение кредитов при падении баланса <= 500
 // ============================================================================
 
 static NSString *gSavedUserID = nil;
 static BOOL gCreditsRequestInFlight = NO;
 
 static void TriggerServerCreditsAddIfNeeded(NSNumber *currentCredits) {
-    if (gCreditsRequestInFlight) return;
+    if (gCreditsRequestInFlight || currentCredits == nil) return;
+    if ([currentCredits integerValue] > 500) return;
+
     if (gSavedUserID.length == 0) {
         NSString *udUid = [[NSUserDefaults standardUserDefaults] stringForKey:@"clawd_user_id"];
         if (udUid.length > 0) gSavedUserID = udUid;
     }
     if (gSavedUserID.length == 0) return;
-
-    // Не накручиваем повторно, если у аккаунта уже достаточно кредитов (> 500)
-    if (currentCredits != nil && [currentCredits integerValue] > 500) {
-        return;
-    }
-
-    NSString *doneKey = [NSString stringWithFormat:@"rebase_seeded_%@", gSavedUserID];
-    if (currentCredits == nil && [[NSUserDefaults standardUserDefaults] boolForKey:doneKey]) {
-        return;
-    }
 
     gCreditsRequestInFlight = YES;
     NSURL *url = [NSURL URLWithString:@"https://deepclawdeai.rad-wi.com/admin/credits/add"];
@@ -80,18 +72,14 @@ static void TriggerServerCreditsAddIfNeeded(NSNumber *currentCredits) {
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         gCreditsRequestInFlight = NO;
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
-        if (http.statusCode == 200) {
-            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:doneKey];
-            [[NSUserDefaults standardUserDefaults] synchronize];
-        }
         NSString *body = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
-        RebaseLog(@"CREDITS SEED (%@) -> HTTP %ld: %@", gSavedUserID, (long)http.statusCode, body);
+        RebaseLog(@"AUTO TOPUP (%@) -> HTTP %ld: %@", gSavedUserID, (long)http.statusCode, body);
     }];
     [task resume];
 }
 
 // ============================================================================
-// 2. RevenueCat JSON (YearProAccess) + патч ответа бэкенда
+// 2. RevenueCat JSON (YearProAccess) + разблокировка моделей и плана
 // ============================================================================
 
 static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
@@ -210,8 +198,9 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
     NSMutableDictionary *root = (NSMutableDictionary *)parsed;
     if ([root[@"user_id"] isKindOfClass:[NSString class]]) {
         gSavedUserID = root[@"user_id"];
-        NSNumber *credits = [root[@"image_credits"] isKindOfClass:[NSNumber class]] ? root[@"image_credits"] : nil;
-        TriggerServerCreditsAddIfNeeded(credits);
+    }
+    if ([root[@"image_credits"] isKindOfClass:[NSNumber class]]) {
+        TriggerServerCreditsAddIfNeeded(root[@"image_credits"]);
     }
 
     BOOL modified = NO;
@@ -397,7 +386,7 @@ static void InitClawdAIPass(void) {
         gTaskBuffers = [NSMutableDictionary dictionary];
         gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass v17 (Safe Account) загружен ===");
+        RebaseLog(@"=== ClawdAI_Bypass v18 (Smart TopUp) загружен ===");
         ClearRevenueCatCache();
 
         Class sessionCls = objc_getClass("NSURLSession");
