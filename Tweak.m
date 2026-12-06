@@ -40,43 +40,69 @@ static void RebaseLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// 1. Пополнение кредитов на сервере через /admin/credits/add
+// 1. Пополнение кредитов и попытка синхронизации плана на сервере
 // ============================================================================
 
 static NSString *gSavedUserID = nil;
 static BOOL gCreditsAdded = NO;
+static BOOL gPlanSyncSent = NO;
 
-static void TriggerServerCreditsAddIfReady(void) {
-    if (gCreditsAdded) return;
+static void TriggerServerSyncIfReady(void) {
     if (gSavedUserID.length == 0) {
         NSString *udUid = [[NSUserDefaults standardUserDefaults] stringForKey:@"clawd_user_id"];
         if (udUid.length > 0) gSavedUserID = udUid;
     }
     if (gSavedUserID.length == 0) return;
 
-    gCreditsAdded = YES;
-    NSURL *url = [NSURL URLWithString:@"https://deepclawdeai.rad-wi.com/admin/credits/add"];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    req.HTTPMethod = @"POST";
-    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    if (!gCreditsAdded) {
+        gCreditsAdded = YES;
+        NSURL *url = [NSURL URLWithString:@"https://deepclawdeai.rad-wi.com/admin/credits/add"];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        req.HTTPMethod = @"POST";
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
-    NSDictionary *payload = @{
-        @"user_id": gSavedUserID,
-        @"amount": @15000
-    };
-    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        NSDictionary *payload = @{
+            @"user_id": gSavedUserID,
+            @"amount": @15000
+        };
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
 
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
-        NSString *body = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
-        RebaseLog(@"CREDITS ADDED -> HTTP %ld: %@", (long)http.statusCode, body);
-    }];
-    [task resume];
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+            NSString *body = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
+            RebaseLog(@"CREDITS ADDED -> HTTP %ld: %@", (long)http.statusCode, body);
+        }];
+        [task resume];
+    }
+
+    if (!gPlanSyncSent) {
+        gPlanSyncSent = YES;
+        NSURL *url = [NSURL URLWithString:@"https://deepclawdeai.rad-wi.com/set-plan"];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        req.HTTPMethod = @"POST";
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+        // Формат payload предположительный на основе структуры из ответа /auth/
+        NSDictionary *payload = @{
+            @"user_id": gSavedUserID,
+            @"plan_id": @"e15c9244-e374-4a66-a50e-e1ec9bdebf57",
+            @"is_pro": @YES
+        };
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+            NSString *body = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<empty>";
+            RebaseLog(@"SET-PLAN SYNC -> HTTP %ld: %@", (long)http.statusCode, body);
+        }];
+        [task resume];
+    }
 }
 
 // ============================================================================
-// 2. RevenueCat JSON (YearProAccess) + синхронизация плана
+// 2. RevenueCat JSON (YearProAccess) + логирование трафика API
 // ============================================================================
 
 static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
@@ -153,9 +179,32 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
            [lower containsString:@"app-measurement.com"] ||
            [lower containsString:@"firebaselogging"] ||
            [lower containsString:@"/media/"] ||
-           [lower containsString:@"/models"] ||
            [lower containsString:@"/images/styles"] ||
            [lower containsString:@"/admin/credits/"];
+}
+
+static void LogBackendTraffic(NSURLRequest *req, NSURLResponse *resp, NSData *respData) {
+    NSString *urlStr = req.URL.absoluteString ?: @"";
+    if (![urlStr containsString:@"deepclawdeai.rad-wi.com"]) return;
+    if ([urlStr containsString:@"/media/"]) return;
+
+    NSString *reqBody = req.HTTPBody.length > 0
+        ? [[NSString alloc] initWithData:req.HTTPBody encoding:NSUTF8StringEncoding]
+        : @"<empty>";
+    if (reqBody.length > 600) reqBody = [[reqBody substringToIndex:600] stringByAppendingString:@"..."];
+
+    NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
+    NSString *respBody = respData.length > 0
+        ? [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding]
+        : @"<empty>";
+    if (respBody.length > 800) respBody = [[respBody substringToIndex:800] stringByAppendingString:@"..."];
+
+    RebaseLog(@"API %@ %@ | REQ: %@ | HTTP %ld | RESP: %@",
+              req.HTTPMethod ?: @"GET",
+              urlStr,
+              reqBody,
+              (long)http.statusCode,
+              respBody);
 }
 
 static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
@@ -193,7 +242,7 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
     NSMutableDictionary *root = (NSMutableDictionary *)parsed;
     if ([root[@"user_id"] isKindOfClass:[NSString class]]) {
         gSavedUserID = root[@"user_id"];
-        TriggerServerCreditsAddIfReady();
+        TriggerServerSyncIfReady();
     }
 
     BOOL modified = NO;
@@ -249,6 +298,7 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(
     }
 
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        LogBackendTraffic(request, resp, data);
         NSURLResponse *finalResp = PatchHTTPResponseIfNeeded(resp, urlStr);
         NSData *patched = PatchSubscriptionJSON(data, urlStr);
         completionHandler(patched, finalResp, err);
@@ -304,6 +354,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
 
     if (!ShouldSkipURL(urlStr) && (buf.length > 0 || IsRevenueCatCustomerInfoURL(urlStr)) &&
         recvVal && [task isKindOfClass:[NSURLSessionDataTask class]]) {
+        LogBackendTraffic(req, task.response, buf);
         NSData *patched = PatchSubscriptionJSON(buf, urlStr);
         DidReceiveDataImp origRecv = (DidReceiveDataImp)[recvVal pointerValue];
         origRecv(self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched);
@@ -368,7 +419,7 @@ static void InitClawdAIPass(void) {
         gTaskBuffers = [NSMutableDictionary dictionary];
         gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass v12 (Clean Release) загружен ===");
+        RebaseLog(@"=== ClawdAI_Bypass v13 (Diag + SetPlan) загружен ===");
         ClearRevenueCatCache();
 
         Class sessionCls = objc_getClass("NSURLSession");
@@ -388,7 +439,7 @@ static void InitClawdAIPass(void) {
         }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            TriggerServerCreditsAddIfReady();
+            TriggerServerSyncIfReady();
         });
     }
 }
