@@ -1,8 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
-// Пишем лог и в системный NSLog, и в Documents/rebase_clawd.log (видно в приложении "Файлы")
 static void RebaseLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
@@ -33,28 +33,98 @@ static void RebaseLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// 1. Патч JSON-ответа RevenueCat и кастомного API
+// 1. Генерация полного ответа RevenueCat
 // ============================================================================
 
-static BOOL IsInterestingURL(NSString *urlStr) {
-    if (!urlStr || urlStr.length == 0) return NO;
+static NSMutableDictionary *BuildFakeSubscriberDict(NSDictionary *existingSubscriber) {
+    NSMutableDictionary *subscriber = existingSubscriber
+        ? [existingSubscriber mutableCopy]
+        : [NSMutableDictionary dictionary];
+
+    NSDictionary *fakeSub = @{
+        @"expires_date": @"2099-12-31T23:59:59Z",
+        @"original_purchase_date": @"2024-01-01T00:00:00Z",
+        @"purchase_date": @"2024-01-01T00:00:00Z",
+        @"store": @"app_store",
+        @"is_sandbox": @NO,
+        @"period_type": @"normal",
+        @"unsubscribe_detected_at": [NSNull null],
+        @"billing_issues_detected_at": [NSNull null]
+    };
+
+    NSDictionary *fakeEntitlement = @{
+        @"expires_date": @"2099-12-31T23:59:59Z",
+        @"purchase_date": @"2024-01-01T00:00:00Z",
+        @"product_identifier": @"pro_yearly",
+        @"grace_period_expires_date": [NSNull null]
+    };
+
+    NSMutableDictionary *subs = [subscriber[@"subscriptions"] isKindOfClass:[NSDictionary class]]
+        ? [subscriber[@"subscriptions"] mutableCopy] : [NSMutableDictionary dictionary];
+    subs[@"pro_yearly"] = fakeSub;
+    subs[@"pro_monthly"] = fakeSub;
+    subs[@"pro_weekly"] = fakeSub;
+    subscriber[@"subscriptions"] = subs;
+
+    NSMutableDictionary *entitlements = [subscriber[@"entitlements"] isKindOfClass:[NSDictionary class]]
+        ? [subscriber[@"entitlements"] mutableCopy] : [NSMutableDictionary dictionary];
+
+    for (NSString *key in [entitlements allKeys]) {
+        entitlements[key] = fakeEntitlement;
+    }
+    for (NSString *k in @[@"pro", @"premium", @"plus", @"unlimited", @"Pro", @"Premium", @"all_access"]) {
+        entitlements[k] = fakeEntitlement;
+    }
+    subscriber[@"entitlements"] = entitlements;
+
+    if (!subscriber[@"original_app_user_id"]) {
+        subscriber[@"original_app_user_id"] = @"$RCAnonymousID:rebase_unlocked";
+    }
+    if (!subscriber[@"first_seen"]) {
+        subscriber[@"first_seen"] = @"2024-01-01T00:00:00Z";
+    }
+    return subscriber;
+}
+
+static BOOL IsRevenueCatSubscriberOrReceiptURL(NSString *urlStr) {
     NSString *lower = [urlStr lowercaseString];
-    return [lower containsString:@"revenuecat"] ||
-           [lower containsString:@"subscribers"] ||
-           [lower containsString:@"offerings"] ||
-           [lower containsString:@"receipt"] ||
-           [lower containsString:@"entitle"] ||
-           [lower containsString:@"subscri"] ||
-           [lower containsString:@"premium"] ||
-           [lower containsString:@"clawd"] ||
-           [lower containsString:@"user"] ||
-           [lower containsString:@"account"] ||
-           [lower containsString:@"quota"] ||
-           [lower containsString:@"limit"] ||
-           [lower containsString:@"plan"];
+    return [lower containsString:@"revenuecat.com"] &&
+           ([lower containsString:@"/subscribers"] || [lower containsString:@"/receipts"]);
+}
+
+static BOOL ShouldSkipURL(NSString *urlStr) {
+    if (!urlStr || urlStr.length == 0) return YES;
+    NSString *lower = [urlStr lowercaseString];
+    // Игнорируем только телеметрию Google/Crashlytics, всё остальное логируем и проверяем
+    return [lower containsString:@"google-analytics"] ||
+           [lower containsString:@"crashlytics"] ||
+           [lower containsString:@"app-measurement.com"] ||
+           [lower containsString:@"firebaselogging"];
 }
 
 static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
+    if (ShouldSkipURL(urlStr)) return originalData;
+
+    if (IsRevenueCatSubscriberOrReceiptURL(urlStr)) {
+        NSDictionary *origDict = nil;
+        if (originalData.length > 0) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:originalData options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                origDict = (NSDictionary *)parsed;
+            }
+        }
+        NSMutableDictionary *root = origDict ? [origDict mutableCopy] : [NSMutableDictionary dictionary];
+        [root removeObjectForKey:@"code"];
+        [root removeObjectForKey:@"message"];
+        root[@"request_date"] = @"2026-12-06T00:00:00Z";
+        root[@"request_date_ms"] = @1796515200000;
+        root[@"subscriber"] = BuildFakeSubscriberDict(origDict[@"subscriber"]);
+
+        NSData *patched = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+        RebaseLog(@"RC PATCH -> %@", urlStr);
+        return patched ?: originalData;
+    }
+
     if (!originalData || originalData.length == 0) return originalData;
 
     NSError *jsonErr = nil;
@@ -68,95 +138,55 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
     NSMutableDictionary *root = (NSMutableDictionary *)parsed;
     BOOL modified = NO;
 
-    // 1) Стандартный ответ RevenueCat (/v1/subscribers/<app_user_id>)
-    if ([root[@"subscriber"] isKindOfClass:[NSMutableDictionary class]]) {
-        NSMutableDictionary *subscriber = root[@"subscriber"];
-
-        NSDictionary *fakeSub = @{
-            @"expires_date": @"2099-12-31T23:59:59Z",
-            @"original_purchase_date": @"2024-01-01T00:00:00Z",
-            @"purchase_date": @"2024-01-01T00:00:00Z",
-            @"store": @"app_store",
-            @"is_sandbox": @NO,
-            @"period_type": @"normal",
-            @"unsubscribe_detected_at": [NSNull null],
-            @"billing_issues_detected_at": [NSNull null]
-        };
-
-        NSDictionary *fakeEntitlement = @{
-            @"expires_date": @"2099-12-31T23:59:59Z",
-            @"purchase_date": @"2024-01-01T00:00:00Z",
-            @"product_identifier": @"pro_yearly",
-            @"grace_period_expires_date": [NSNull null]
-        };
-
-        NSMutableDictionary *subs = [subscriber[@"subscriptions"] isKindOfClass:[NSMutableDictionary class]]
-            ? subscriber[@"subscriptions"] : [NSMutableDictionary dictionary];
-        subs[@"pro_yearly"] = fakeSub;
-        subs[@"pro_monthly"] = fakeSub;
-        subscriber[@"subscriptions"] = subs;
-
-        NSMutableDictionary *entitlements = [subscriber[@"entitlements"] isKindOfClass:[NSMutableDictionary class]]
-            ? subscriber[@"entitlements"] : [NSMutableDictionary dictionary];
-
-        NSArray *existingKeys = [entitlements allKeys];
-        for (NSString *key in existingKeys) {
-            entitlements[key] = fakeEntitlement;
-        }
-        entitlements[@"pro"] = fakeEntitlement;
-        entitlements[@"premium"] = fakeEntitlement;
-        entitlements[@"plus"] = fakeEntitlement;
-        entitlements[@"unlimited"] = fakeEntitlement;
-        subscriber[@"entitlements"] = entitlements;
-
-        modified = YES;
-        RebaseLog(@"Патч RevenueCat JSON применён: %@", urlStr);
-    }
-
-    // 2) Поля собственного бэкенда Clawd AI (если проверка дублируется на сервере приложения)
     NSArray *boolKeys = @[
         @"is_pro", @"isPro", @"is_premium", @"isPremium",
         @"has_subscription", @"hasSubscription", @"active",
-        @"subscribed", @"is_subscribed", @"isSubscribed", @"vip", @"is_vip"
+        @"subscribed", @"is_subscribed", @"isSubscribed", @"vip", @"is_vip", @"pro"
     ];
     for (NSString *bKey in boolKeys) {
-        if (root[bKey] != nil) {
+        if ([root[bKey] isKindOfClass:[NSNumber class]]) {
             root[bKey] = @YES;
             modified = YES;
         }
     }
-    if ([root[@"data"] isKindOfClass:[NSMutableDictionary class]]) {
-        NSMutableDictionary *dataDict = root[@"data"];
-        for (NSString *bKey in boolKeys) {
-            if (dataDict[bKey] != nil) {
-                dataDict[bKey] = @YES;
-                modified = YES;
-            }
-        }
-    }
-    if ([root[@"user"] isKindOfClass:[NSMutableDictionary class]]) {
-        NSMutableDictionary *userDict = root[@"user"];
-        for (NSString *bKey in boolKeys) {
-            if (userDict[bKey] != nil) {
-                userDict[bKey] = @YES;
-                modified = YES;
+    for (NSString *nestedKey in @[@"data", @"user", @"subscription", @"status", @"profile"]) {
+        if ([root[nestedKey] isKindOfClass:[NSMutableDictionary class]]) {
+            NSMutableDictionary *subDict = root[nestedKey];
+            for (NSString *bKey in boolKeys) {
+                if ([subDict[bKey] isKindOfClass:[NSNumber class]]) {
+                    subDict[bKey] = @YES;
+                    modified = YES;
+                }
             }
         }
     }
 
-    if (!modified) {
-        NSString *raw = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
-        if (raw.length > 1000) raw = [[raw substringToIndex:1000] stringByAppendingString:@"..."];
-        RebaseLog(@"API ответ без патча [%@]: %@", urlStr, raw);
-        return originalData;
-    }
+    NSString *raw = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
+    if (raw.length > 600) raw = [[raw substringToIndex:600] stringByAppendingString:@"..."];
+    RebaseLog(@"NET [%@] (mod=%d): %@", urlStr, modified, raw);
 
+    if (!modified) return originalData;
     NSData *newData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
     return newData ?: originalData;
 }
 
+static NSURLResponse *PatchHTTPResponseIfNeeded(NSURLResponse *response, NSString *urlStr) {
+    if (!IsRevenueCatSubscriberOrReceiptURL(urlStr)) return response;
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
+        if (httpResp.statusCode >= 400 && httpResp.URL) {
+            RebaseLog(@"HTTP %ld -> 200 для %@", (long)httpResp.statusCode, urlStr);
+            return [[NSHTTPURLResponse alloc] initWithURL:httpResp.URL
+                                               statusCode:200
+                                              HTTPVersion:@"HTTP/1.1"
+                                             headerFields:httpResp.allHeaderFields];
+        }
+    }
+    return response;
+}
+
 // ============================================================================
-// 2. Перехват NSURLSession (completionHandler + delegate для RevenueCat/Alamofire)
+// 2. Перехват NSURLSession (все методы + многоклассовые делегаты)
 // ============================================================================
 
 typedef NSURLSessionDataTask *(*DataTaskReqImp)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
@@ -167,13 +197,14 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
 ) {
     NSString *urlStr = request.URL.absoluteString ?: @"";
-    if (!completionHandler || !IsInterestingURL(urlStr)) {
+    if (!completionHandler || ShouldSkipURL(urlStr)) {
         return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
     }
 
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSURLResponse *finalResp = PatchHTTPResponseIfNeeded(resp, urlStr);
         NSData *patched = PatchSubscriptionJSON(data, urlStr);
-        completionHandler(patched, resp, err);
+        completionHandler(patched, finalResp, err);
     };
     return orig_dataTaskWithRequest(self, _cmd, request, wrapped);
 }
@@ -186,62 +217,73 @@ static NSURLSessionDataTask *hook_dataTaskWithURL(
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
 ) {
     NSString *urlStr = url.absoluteString ?: @"";
-    if (!completionHandler || !IsInterestingURL(urlStr)) {
+    if (!completionHandler || ShouldSkipURL(urlStr)) {
         return orig_dataTaskWithURL(self, _cmd, url, completionHandler);
     }
 
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSURLResponse *finalResp = PatchHTTPResponseIfNeeded(resp, urlStr);
         NSData *patched = PatchSubscriptionJSON(data, urlStr);
-        completionHandler(patched, resp, err);
+        completionHandler(patched, finalResp, err);
     };
     return orig_dataTaskWithURL(self, _cmd, url, wrapped);
 }
 
-// Для delegate-запросов (Alamofire / URLSessionDataDelegate)
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers = nil;
-static NSLock *gBufferLock = nil;
+static NSLock *gLock = nil;
 
 typedef void (*DidReceiveDataImp)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *);
-static DidReceiveDataImp orig_didReceiveData = NULL;
+typedef void (*DidCompleteImp)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *);
 
 static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
     NSString *urlStr = dataTask.currentRequest.URL.absoluteString ?: dataTask.originalRequest.URL.absoluteString ?: @"";
-    if (IsInterestingURL(urlStr) && data.length > 0) {
-        [gBufferLock lock];
-        NSNumber *key = @(dataTask.taskIdentifier);
-        NSMutableData *buf = gTaskBuffers[key];
+    NSString *clsKey = NSStringFromClass(object_getClass(self));
+
+    [gLock lock];
+    NSValue *impVal = gOrigDidReceiveMap[clsKey];
+    if (!ShouldSkipURL(urlStr) && data.length > 0) {
+        NSNumber *tKey = @(dataTask.taskIdentifier);
+        NSMutableData *buf = gTaskBuffers[tKey];
         if (!buf) {
             buf = [NSMutableData data];
-            gTaskBuffers[key] = buf;
+            gTaskBuffers[tKey] = buf;
         }
         [buf appendData:data];
-        [gBufferLock unlock];
-        return; // Отдадим пропатченный буфер в didCompleteWithError
+        [gLock unlock];
+        return;
     }
-    if (orig_didReceiveData) {
-        orig_didReceiveData(self, _cmd, session, dataTask, data);
+    [gLock unlock];
+
+    if (impVal) {
+        DidReceiveDataImp orig = (DidReceiveDataImp)[impVal pointerValue];
+        orig(self, _cmd, session, dataTask, data);
     }
 }
 
-typedef void (*DidCompleteImp)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *);
-static DidCompleteImp orig_didComplete = NULL;
-
 static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
     NSString *urlStr = task.currentRequest.URL.absoluteString ?: task.originalRequest.URL.absoluteString ?: @"";
-    if (IsInterestingURL(urlStr)) {
-        [gBufferLock lock];
-        NSNumber *key = @(task.taskIdentifier);
-        NSMutableData *buf = gTaskBuffers[key];
-        [gTaskBuffers removeObjectForKey:key];
-        [gBufferLock unlock];
+    NSString *clsKey = NSStringFromClass(object_getClass(self));
 
-        if (buf.length > 0 && orig_didReceiveData && [task isKindOfClass:[NSURLSessionDataTask class]]) {
-            NSData *patched = PatchSubscriptionJSON(buf, urlStr);
-            orig_didReceiveData(self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched);
-        }
+    [gLock lock];
+    NSValue *recvVal = gOrigDidReceiveMap[clsKey];
+    NSValue *compVal = gOrigDidCompleteMap[clsKey];
+    NSNumber *tKey = @(task.taskIdentifier);
+    NSMutableData *buf = gTaskBuffers[tKey];
+    [gTaskBuffers removeObjectForKey:tKey];
+    [gLock unlock];
+
+    if (!ShouldSkipURL(urlStr) && (buf.length > 0 || IsRevenueCatSubscriberOrReceiptURL(urlStr)) &&
+        recvVal && [task isKindOfClass:[NSURLSessionDataTask class]]) {
+        NSData *patched = PatchSubscriptionJSON(buf, urlStr);
+        DidReceiveDataImp origRecv = (DidReceiveDataImp)[recvVal pointerValue];
+        origRecv(self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched);
     }
-    if (orig_didComplete) {
-        orig_didComplete(self, _cmd, session, task, error);
+
+    if (compVal) {
+        DidCompleteImp origComp = (DidCompleteImp)[compVal pointerValue];
+        origComp(self, _cmd, session, task, error);
     }
 }
 
@@ -256,24 +298,34 @@ static NSURLSession *hook_sessionWithConfig(
 ) {
     if (delegate) {
         Class delCls = object_getClass(delegate);
-        Method mData = class_getInstanceMethod(delCls, @selector(URLSession:dataTask:didReceiveData:));
-        Method mDone = class_getInstanceMethod(delCls, @selector(URLSession:task:didCompleteWithError:));
-        if (mData && !orig_didReceiveData) {
-            orig_didReceiveData = (DidReceiveDataImp)method_getImplementation(mData);
-            method_setImplementation(mData, (IMP)hook_didReceiveData);
-            RebaseLog(@"Hooked delegate didReceiveData on %s", class_getName(delCls));
+        NSString *clsKey = NSStringFromClass(delCls);
+
+        [gLock lock];
+        BOOL alreadyHooked = (gOrigDidReceiveMap[clsKey] != nil || gOrigDidCompleteMap[clsKey] != nil);
+        if (!alreadyHooked) {
+            Method mData = class_getInstanceMethod(delCls, @selector(URLSession:dataTask:didReceiveData:));
+            Method mDone = class_getInstanceMethod(delCls, @selector(URLSession:task:didCompleteWithError:));
+            if (mData) {
+                IMP origD = method_getImplementation(mData);
+                gOrigDidReceiveMap[clsKey] = [NSValue valueWithPointer:origD];
+                method_setImplementation(mData, (IMP)hook_didReceiveData);
+            }
+            if (mDone) {
+                IMP origC = method_getImplementation(mDone);
+                gOrigDidCompleteMap[clsKey] = [NSValue valueWithPointer:origC];
+                method_setImplementation(mDone, (IMP)hook_didComplete);
+            }
+            if (mData || mDone) {
+                RebaseLog(@"Hooked URLSessionDelegate: %@", clsKey);
+            }
         }
-        if (mDone && !orig_didComplete) {
-            orig_didComplete = (DidCompleteImp)method_getImplementation(mDone);
-            method_setImplementation(mDone, (IMP)hook_didComplete);
-            RebaseLog(@"Hooked delegate didComplete on %s", class_getName(delCls));
-        }
+        [gLock unlock];
     }
     return orig_sessionWithConfig(self, _cmd, config, delegate, queue);
 }
 
 // ============================================================================
-// 3. Очистка кэша RevenueCat и хуки ObjC-методов
+// 3. Очистка кэша RevenueCat + дамп классов приложения
 // ============================================================================
 
 static void ClearRevenueCatCache(void) {
@@ -292,27 +344,49 @@ static void ClearRevenueCatCache(void) {
     }
 }
 
-static BOOL swizzled_returnYES(id self, SEL _cmd) { return YES; }
-static NSDate *swizzled_expDate(id self, SEL _cmd) { return [NSDate dateWithTimeIntervalSinceNow:315360000.0]; }
+static void DumpMainBinaryClasses(void) {
+    NSString *execPath = [[NSBundle mainBundle] executablePath];
+    if (!execPath) return;
 
-static void PatchObjCMethod(Class cls, SEL sel, IMP newImp) {
-    if (!cls) return;
-    Method m = class_getInstanceMethod(cls, sel);
-    if (m) {
-        method_setImplementation(m, newImp);
-        RebaseLog(@"Hooked [%s %s]", class_getName(cls), sel_getName(sel));
+    unsigned int count = 0;
+    const char **classes = objc_copyClassNamesForImage([execPath UTF8String], &count);
+    if (!classes) return;
+
+    RebaseLog(@"Всего классов в главном бинарнике: %u", count);
+    for (unsigned int i = 0; i < count; i++) {
+        NSString *clsName = [NSString stringWithUTF8String:classes[i]];
+        NSString *lower = [clsName lowercaseString];
+        if ([lower containsString:@"sub"] || [lower containsString:@"pro"] ||
+            [lower containsString:@"prem"] || [lower containsString:@"upsell"] ||
+            [lower containsString:@"purchas"] || [lower containsString:@"entitle"] ||
+            [lower containsString:@"manager"] || [lower containsString:@"user"] ||
+            [lower containsString:@"setting"] || [lower containsString:@"viewcontroller"]) {
+            Class cls = objc_getClass(classes[i]);
+            unsigned int mCount = 0;
+            Method *methods = class_copyMethodList(cls, &mCount);
+            NSMutableArray *mNames = [NSMutableArray array];
+            for (unsigned int m = 0; m < mCount; m++) {
+                [mNames addObject:NSStringFromSelector(method_getName(methods[m]))];
+            }
+            if (methods) free(methods);
+            RebaseLog(@"CLASS %@ -> [%@]", clsName, [mNames componentsJoinedByString:@", "]);
+        }
     }
+    free(classes);
 }
 
 __attribute__((constructor))
 static void InitClawdAIPass(void) {
     @autoreleasepool {
+        gOrigDidReceiveMap = [NSMutableDictionary dictionary];
+        gOrigDidCompleteMap = [NSMutableDictionary dictionary];
         gTaskBuffers = [NSMutableDictionary dictionary];
-        gBufferLock = [[NSLock alloc] init];
+        gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass загружен в %@ ===", [[NSBundle mainBundle] bundleIdentifier]);
+        RebaseLog(@"=== ClawdAI_Bypass v3 загружен в %@ ===", [[NSBundle mainBundle] bundleIdentifier]);
 
         ClearRevenueCatCache();
+        DumpMainBinaryClasses();
 
         Class sessionCls = objc_getClass("NSURLSession");
         if (sessionCls) {
@@ -334,16 +408,7 @@ static void InitClawdAIPass(void) {
                 orig_sessionWithConfig = (SessionWithConfigImp)method_getImplementation(m3);
                 method_setImplementation(m3, (IMP)hook_sessionWithConfig);
             }
-            RebaseLog(@"Сетевые перехватчики установлены");
-        }
-
-        for (NSString *clsName in @[@"RCEntitlementInfo", @"RevenueCat.EntitlementInfo"]) {
-            Class cls = objc_getClass([clsName UTF8String]);
-            if (cls) {
-                PatchObjCMethod(cls, @selector(isActive), (IMP)swizzled_returnYES);
-                PatchObjCMethod(cls, @selector(willRenew), (IMP)swizzled_returnYES);
-                PatchObjCMethod(cls, @selector(expirationDate), (IMP)swizzled_expDate);
-            }
+            RebaseLog(@"Сетевые перехватчики v3 установлены");
         }
     }
 }
