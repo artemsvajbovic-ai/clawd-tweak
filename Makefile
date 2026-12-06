@@ -1,13 +1,26 @@
-ARCHS = arm64
-TARGET := iphone:clang:latest:15.0
+TARGET_NAME = ClawdAI_Bypass.dylib
+ARCH = arm64
+MIN_IOS = 15.0
 
-INSTALL_TARGET_PROCESSES = Clawd AI
+SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
+CC := $(shell xcrun --sdk iphoneos -f clang)
 
-include $(THEOS)/makefiles/common.mk
+CFLAGS = -arch $(ARCH) \
+         -isysroot $(SDK) \
+         -miphoneos-version-min=$(MIN_IOS) \
+         -fobjc-arc \
+         -Wall -Wextra
 
-TWEAK_NAME = ClawdAI_Bypass
+LDFLAGS = -dynamiclib \
+          -framework Foundation \
+          -lobjc \
+          -install_name @executable_path/Frameworks/$(TARGET_NAME)
 
-ClawdAI_Bypass_FILES = Tweak.x
-ClawdAI_Bypass_CFLAGS = -fobjc-arc
+all: $(TARGET_NAME)
 
-include $(THEOS_MAKE_PATH)/tweak.mk
+$(TARGET_NAME): Tweak.m
+	$(CC) $(CFLAGS) $(LDFLAGS) Tweak.m -o $(TARGET_NAME)
+	ldid -S $(TARGET_NAME)
+
+clean:
+	rm -f $(TARGET_NAME)
