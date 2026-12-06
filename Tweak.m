@@ -7,7 +7,7 @@ static void AppendImageLog(NSString *entry) {
     
     NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
     [fmt setDateFormat:@"HH:mm:ss.SSS"];
-    NSString *line = [NSString stringWithFormat:@"[%@] %@\n----------------------------------------\n",
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n",
                       [fmt stringFromDate:[NSDate date]], entry];
     
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
@@ -24,43 +24,41 @@ static void AppendImageLog(NSString *entry) {
 @implementation NSURLSession (ImageDebugLog)
 
 + (void)load {
+    AppendImageLog(@"=== DYLIB LOADED ===");
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         Class cls = [NSURLSession class];
-        SEL origSel = @selector(dataTaskWithRequest:completionHandler:);
-        SEL swizSel = @selector(dbg_dataTaskWithRequest:completionHandler:);
         
-        Method origMethod = class_getInstanceMethod(cls, origSel);
-        Method swizMethod = class_getInstanceMethod(cls, swizSel);
-        method_exchangeImplementations(origMethod, swizMethod);
+        // 1. Вариант с completionHandler
+        Method m1 = class_getInstanceMethod(cls, @selector(dataTaskWithRequest:completionHandler:));
+        Method s1 = class_getInstanceMethod(cls, @selector(dbg_dataTaskWithRequest:completionHandler:));
+        if (m1 && s1) method_exchangeImplementations(m1, s1);
+        
+        // 2. Вариант для Swift async/await и делегатов (Alamofire / URLSessionDataDelegate)
+        Method m2 = class_getInstanceMethod(cls, @selector(dataTaskWithRequest:));
+        Method s2 = class_getInstanceMethod(cls, @selector(dbg_dataTaskWithRequest:));
+        if (m2 && s2) method_exchangeImplementations(m2, s2);
     });
+}
+
+- (NSURLSessionDataTask *)dbg_dataTaskWithRequest:(NSURLRequest *)request {
+    NSString *urlStr = request.URL.absoluteString ?: @"<nil>";
+    AppendImageLog([NSString stringWithFormat:@"DELEGATE REQ %@ %@", request.HTTPMethod, urlStr]);
+    return [self dbg_dataTaskWithRequest:request];
 }
 
 - (NSURLSessionDataTask *)dbg_dataTaskWithRequest:(NSURLRequest *)request
                                 completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    NSString *urlStr = request.URL.absoluteString ?: @"";
+    NSString *urlStr = request.URL.absoluteString ?: @"<nil>";
+    AppendImageLog([NSString stringWithFormat:@"BLOCK REQ %@ %@", request.HTTPMethod, urlStr]);
     
-    // Фильтруем только эндпоинты генерации и проверки статуса изображений
-    if ([urlStr containsString:@"/images/"]) {
-        NSString *reqBody = request.HTTPBody ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding] : @"<empty>";
-        AppendImageLog([NSString stringWithFormat:@"REQ %@ %@\nBody: %@", request.HTTPMethod, urlStr, reqBody]);
-        
-        void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSInteger statusCode = [(NSHTTPURLResponse *)response statusCode];
-            NSString *respBody = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<no data>";
-            
-            AppendImageLog([NSString stringWithFormat:@"RES [%ld] %@\nError: %@\nJSON: %@",
-                            (long)statusCode, urlStr, error.localizedDescription ?: @"none", respBody]);
-            
-            if (completionHandler) {
-                completionHandler(data, response, error);
-            }
-        };
-        
-        return [self dbg_dataTaskWithRequest:request completionHandler:wrappedHandler];
-    }
-    
-    return [self dbg_dataTaskWithRequest:request completionHandler:completionHandler];
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger code = [(NSHTTPURLResponse *)response statusCode];
+        NSString *body = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"<no data>";
+        AppendImageLog([NSString stringWithFormat:@"RES [%ld] %@ -> %@", (long)code, urlStr, body]);
+        if (completionHandler) completionHandler(data, response, error);
+    };
+    return [self dbg_dataTaskWithRequest:request completionHandler:wrapped];
 }
 
 @end
