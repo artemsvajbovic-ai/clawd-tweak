@@ -3,6 +3,14 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+static NSString *DocumentsFilePath(NSString *filename) {
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.count > 0) {
+        return [paths[0] stringByAppendingPathComponent:filename];
+    }
+    return nil;
+}
+
 static void RebaseLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
@@ -14,9 +22,8 @@ static void RebaseLog(NSString *format, ...) {
     static NSString *logPath = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        if (paths.count > 0) {
-            logPath = [paths[0] stringByAppendingPathComponent:@"rebase_clawd.log"];
+        logPath = DocumentsFilePath(@"rebase_clawd.log");
+        if (logPath) {
             [@"" writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         }
     });
@@ -33,7 +40,90 @@ static void RebaseLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// 1. RevenueCat JSON (только YearProAccess на 15 000 кредитов)
+// 1. Сканер всех API-строк из главного бинарника Clawd AI
+// ============================================================================
+
+static void ScanMainBinaryAPIStrings(void) {
+    NSString *execPath = [[NSBundle mainBundle] executablePath];
+    NSString *outPath = DocumentsFilePath(@"api_strings.txt");
+    if (!execPath || !outPath) return;
+
+    NSData *binData = [NSData dataWithContentsOfFile:execPath];
+    if (!binData || binData.length == 0) {
+        RebaseLog(@"Не удалось прочитать бинарник: %@", execPath);
+        return;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)binData.bytes;
+    NSUInteger len = binData.length;
+
+    NSMutableOrderedSet<NSString *> *apiStrings = [NSMutableOrderedSet orderedSet];
+    NSMutableData *current = [NSMutableData data];
+
+    NSArray *keywords = @[
+        @"rad-wi", @"admin", @"credit", @"plan", @"user", @"image",
+        @"generate", @"auth", @"subscri", @"purchas", @"receipt",
+        @"webhook", @"grant", @"balance", @"token", @"quota", @"limit",
+        @"topup", @"pack", @"iap", @"store", @"verify", @"sync"
+    ];
+
+    for (NSUInteger i = 0; i < len; i++) {
+        uint8_t c = bytes[i];
+        if (c >= 0x20 && c <= 0x7E) {
+            [current appendBytes:&c length:1];
+        } else {
+            if (current.length >= 4 && current.length <= 240) {
+                NSString *s = [[NSString alloc] initWithData:current encoding:NSUTF8StringEncoding];
+                if (s && ![s containsString:@" "]) {
+                    NSString *lower = [s lowercaseString];
+                    BOOL isPath = ([s hasPrefix:@"/"] && s.length > 2 && ![s hasPrefix:@"//"] &&
+                                   ![lower hasPrefix:@"/usr/"] && ![lower hasPrefix:@"/system/"] &&
+                                   ![lower hasPrefix:@"/library/"] && ![lower hasPrefix:@"/private/"] &&
+                                   ![lower hasPrefix:@"/var/"] && ![lower hasPrefix:@"/dev/"]);
+                    BOOL hasHttp = [lower hasPrefix:@"http://"] || [lower hasPrefix:@"https://"];
+                    BOOL hasKeyword = NO;
+                    for (NSString *kw in keywords) {
+                        if ([lower containsString:kw] && ([s containsString:@"/"] || [s containsString:@"_"])) {
+                            hasKeyword = YES;
+                            break;
+                        }
+                    }
+
+                    if (isPath || hasHttp || hasKeyword) {
+                        [apiStrings addObject:s];
+                    }
+                }
+            }
+            [current setLength:0];
+        }
+    }
+
+    NSMutableString *report = [NSMutableString stringWithFormat:@"=== API & Endpoint Scan (%lu строк) ===\n\n", (unsigned long)apiStrings.count];
+    for (NSString *item in apiStrings) {
+        [report appendFormat:@"%@\n", item];
+    }
+
+    [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    RebaseLog(@"Сканирование завершено: найдено %lu строк, сохранено в api_strings.txt", (unsigned long)apiStrings.count);
+
+    // Дополнительно проверяем, открыт ли /openapi.json на бэкенде
+    NSURL *openApiURL = [NSURL URLWithString:@"https://deepclawdeai.rad-wi.com/openapi.json"];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:openApiURL completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+        RebaseLog(@"Проверка /openapi.json -> HTTP %ld (bytes=%lu)", (long)http.statusCode, (unsigned long)data.length);
+        if (http.statusCode == 200 && data.length > 0) {
+            NSString *schemaPath = DocumentsFilePath(@"openapi_schema.json");
+            if (schemaPath) {
+                [data writeToFile:schemaPath atomically:YES];
+                RebaseLog(@"Схема OpenAPI сохранена в openapi_schema.json!");
+            }
+        }
+    }];
+    [task resume];
+}
+
+// ============================================================================
+// 2. RevenueCat JSON (YearProAccess) + патч клиентского UI
 // ============================================================================
 
 static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
@@ -84,7 +174,6 @@ static NSMutableDictionary *BuildFakeSubscriberDict(NSDictionary *existingSubscr
         @"grace_period_expires_date": [NSNull null]
     };
 
-    // Оставляем ТОЛЬКО годовой план YearProAccess (15000 кредитов), чтобы не перебивалось WeekProAccess
     subscriber[@"subscriptions"] = [@{
         @"com.deepclawdai.clawdai.yearly": fakeSub
     } mutableCopy];
@@ -112,7 +201,8 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
            [lower containsString:@"firebaselogging"] ||
            [lower containsString:@"/media/"] ||
            [lower containsString:@"/models"] ||
-           [lower containsString:@"/images/styles"];
+           [lower containsString:@"/images/styles"] ||
+           [lower containsString:@"openapi.json"];
 }
 
 static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
@@ -134,17 +224,10 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
         root[@"subscriber"] = BuildFakeSubscriberDict(origDict[@"subscriber"], urlStr);
 
         NSData *patched = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-        RebaseLog(@"RC PATCH (YearProAccess ONLY) -> %@", urlStr);
         return patched ?: originalData;
     }
 
     if (!originalData || originalData.length == 0) return originalData;
-
-    NSString *raw = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
-    if (raw) {
-        NSString *preview = raw.length > 800 ? [[raw substringToIndex:800] stringByAppendingString:@"..."] : raw;
-        RebaseLog(@"HTTP RESP [%@]: %@", urlStr, preview);
-    }
 
     NSError *jsonErr = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:originalData
@@ -202,23 +285,8 @@ static NSURLResponse *PatchHTTPResponseIfNeeded(NSURLResponse *response, NSStrin
 }
 
 // ============================================================================
-// 2. Перехват NSURLSession + чтение исходящего тела (HTTPBody / uploadTask)
+// 3. Перехват NSURLSession
 // ============================================================================
-
-static void LogRequestWithBody(NSURLRequest *request, NSData *explicitBody) {
-    NSString *urlStr = request.URL.absoluteString ?: @"";
-    if (![urlStr containsString:@"rad-wi.com"] && ![urlStr containsString:@"revenuecat.com"]) return;
-    if ([urlStr containsString:@"/models"] || [urlStr containsString:@"/images/styles"]) return;
-
-    NSString *method = request.HTTPMethod ?: @"GET";
-    NSData *bodyData = explicitBody ?: request.HTTPBody;
-    if (bodyData.length > 0 && bodyData.length < 4096) {
-        NSString *bodyStr = [[NSString alloc] initWithData:bodyData encoding:NSUTF8StringEncoding];
-        RebaseLog(@"OUT %@ %@ | REQ_BODY: %@", method, urlStr, bodyStr ?: @"<binary>");
-    } else {
-        RebaseLog(@"OUT %@ %@ (headers: %@)", method, urlStr, request.allHTTPHeaderFields[@"Authorization"] ? @"Auth=YES" : @"Auth=NO");
-    }
-}
 
 typedef NSURLSessionDataTask *(*DataTaskReqImp)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
 static DataTaskReqImp orig_dataTaskWithRequest = NULL;
@@ -228,8 +296,6 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
 ) {
     NSString *urlStr = request.URL.absoluteString ?: @"";
-    LogRequestWithBody(request, nil);
-
     if (!completionHandler || ShouldSkipURL(urlStr)) {
         return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
     }
@@ -240,22 +306,6 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(
         completionHandler(patched, finalResp, err);
     };
     return orig_dataTaskWithRequest(self, _cmd, request, wrapped);
-}
-
-typedef NSURLSessionDataTask *(*DataTaskReqOnlyImp)(id, SEL, NSURLRequest *);
-static DataTaskReqOnlyImp orig_dataTaskWithRequestOnly = NULL;
-
-static NSURLSessionDataTask *hook_dataTaskWithRequestOnly(id self, SEL _cmd, NSURLRequest *request) {
-    LogRequestWithBody(request, nil);
-    return orig_dataTaskWithRequestOnly(self, _cmd, request);
-}
-
-typedef NSURLSessionUploadTask *(*UploadTaskDataImp)(id, SEL, NSURLRequest *, NSData *);
-static UploadTaskDataImp orig_uploadTaskWithRequestFromData = NULL;
-
-static NSURLSessionUploadTask *hook_uploadTaskWithRequestFromData(id self, SEL _cmd, NSURLRequest *request, NSData *bodyData) {
-    LogRequestWithBody(request, bodyData);
-    return orig_uploadTaskWithRequestFromData(self, _cmd, request, bodyData);
 }
 
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
@@ -370,8 +420,9 @@ static void InitClawdAIPass(void) {
         gTaskBuffers = [NSMutableDictionary dictionary];
         gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass v7 загружен ===");
+        RebaseLog(@"=== ClawdAI_Bypass v8 (API Scanner) загружен ===");
         ClearRevenueCatCache();
+        ScanMainBinaryAPIStrings();
 
         Class sessionCls = objc_getClass("NSURLSession");
         if (sessionCls) {
@@ -379,18 +430,6 @@ static void InitClawdAIPass(void) {
             if (m1) {
                 orig_dataTaskWithRequest = (DataTaskReqImp)method_getImplementation(m1);
                 method_setImplementation(m1, (IMP)hook_dataTaskWithRequest);
-            }
-
-            Method m1Only = class_getInstanceMethod(sessionCls, @selector(dataTaskWithRequest:));
-            if (m1Only) {
-                orig_dataTaskWithRequestOnly = (DataTaskReqOnlyImp)method_getImplementation(m1Only);
-                method_setImplementation(m1Only, (IMP)hook_dataTaskWithRequestOnly);
-            }
-
-            Method mUp = class_getInstanceMethod(sessionCls, @selector(uploadTaskWithRequest:fromData:));
-            if (mUp) {
-                orig_uploadTaskWithRequestFromData = (UploadTaskDataImp)method_getImplementation(mUp);
-                method_setImplementation(mUp, (IMP)hook_uploadTaskWithRequestFromData);
             }
 
             Class sessionMeta = object_getClass((id)sessionCls);
