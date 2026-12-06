@@ -13,6 +13,7 @@ CFLAGS = -arch $(ARCH) \
 
 LDFLAGS = -dynamiclib \
           -framework Foundation \
+          -framework UIKit \
           -lobjc \
           -install_name @executable_path/Frameworks/$(TARGET_NAME)
 
