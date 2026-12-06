@@ -40,7 +40,7 @@ static void RebaseLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// 1. Пополнение реальных кредитов на сервере через /admin/credits/add
+// 1. Пополнение кредитов на сервере через /admin/credits/add
 // ============================================================================
 
 static NSString *gSavedUserID = nil;
@@ -76,7 +76,7 @@ static void TriggerServerCreditsAddIfReady(void) {
 }
 
 // ============================================================================
-// 2. RevenueCat JSON (YearProAccess) + диагностика ответов /images/
+// 2. RevenueCat JSON (YearProAccess) + синхронизация плана
 // ============================================================================
 
 static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
@@ -153,11 +153,12 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
            [lower containsString:@"app-measurement.com"] ||
            [lower containsString:@"firebaselogging"] ||
            [lower containsString:@"/media/"] ||
+           [lower containsString:@"/models"] ||
            [lower containsString:@"/images/styles"] ||
            [lower containsString:@"/admin/credits/"];
 }
 
-static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr, NSURLResponse *resp) {
+static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr) {
     if (ShouldSkipURL(urlStr)) return originalData;
 
     if (IsRevenueCatCustomerInfoURL(urlStr)) {
@@ -180,13 +181,6 @@ static NSData *PatchSubscriptionJSON(NSData *originalData, NSString *urlStr, NSU
     }
 
     if (!originalData || originalData.length == 0) return originalData;
-
-    // Логируем ответы генератора изображений и списка моделей
-    if ([urlStr containsString:@"/images/"] || [urlStr containsString:@"/models"]) {
-        NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
-        NSString *raw = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
-        RebaseLog(@"IMG/MODELS RESP [HTTP %ld] %@ -> %@", (long)http.statusCode, urlStr, raw ?: @"<binary>");
-    }
 
     NSError *jsonErr = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:originalData
@@ -239,38 +233,7 @@ static NSURLResponse *PatchHTTPResponseIfNeeded(NSURLResponse *response, NSStrin
 }
 
 // ============================================================================
-// 3. Патч исходящего тела /images/generate (проверка параметров safety)
-// ============================================================================
-
-static NSURLRequest *MaybePatchImageGenerateRequest(NSURLRequest *request) {
-    NSString *urlStr = request.URL.absoluteString ?: @"";
-    if (![urlStr containsString:@"/images/generate"] || request.HTTPBody.length == 0) {
-        return request;
-    }
-
-    id parsed = [NSJSONSerialization JSONObjectWithData:request.HTTPBody
-                                                options:NSJSONReadingMutableContainers
-                                                  error:nil];
-    if (![parsed isKindOfClass:[NSMutableDictionary class]]) {
-        return request;
-    }
-
-    NSMutableDictionary *body = (NSMutableDictionary *)parsed;
-    body[@"disable_safety_checker"] = @YES;
-    body[@"safety_tolerance"] = @6;
-
-    NSData *newBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!newBody) return request;
-
-    NSMutableURLRequest *mut = [request mutableCopy];
-    mut.HTTPBody = newBody;
-    NSString *logStr = [[NSString alloc] initWithData:newBody encoding:NSUTF8StringEncoding];
-    RebaseLog(@"OUT /images/generate (patched) -> %@", logStr);
-    return mut;
-}
-
-// ============================================================================
-// 4. Перехват NSURLSession
+// 3. Перехват NSURLSession
 // ============================================================================
 
 typedef NSURLSessionDataTask *(*DataTaskReqImp)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
@@ -280,27 +243,17 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(
     id self, SEL _cmd, NSURLRequest *request,
     void (^completionHandler)(NSData *, NSURLResponse *, NSError *)
 ) {
-    NSURLRequest *finalReq = MaybePatchImageGenerateRequest(request);
-    NSString *urlStr = finalReq.URL.absoluteString ?: @"";
-
+    NSString *urlStr = request.URL.absoluteString ?: @"";
     if (!completionHandler || ShouldSkipURL(urlStr)) {
-        return orig_dataTaskWithRequest(self, _cmd, finalReq, completionHandler);
+        return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
     }
 
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSURLResponse *finalResp = PatchHTTPResponseIfNeeded(resp, urlStr);
-        NSData *patched = PatchSubscriptionJSON(data, urlStr, resp);
+        NSData *patched = PatchSubscriptionJSON(data, urlStr);
         completionHandler(patched, finalResp, err);
     };
-    return orig_dataTaskWithRequest(self, _cmd, finalReq, wrapped);
-}
-
-typedef NSURLSessionDataTask *(*DataTaskReqOnlyImp)(id, SEL, NSURLRequest *);
-static DataTaskReqOnlyImp orig_dataTaskWithRequestOnly = NULL;
-
-static NSURLSessionDataTask *hook_dataTaskWithRequestOnly(id self, SEL _cmd, NSURLRequest *request) {
-    NSURLRequest *finalReq = MaybePatchImageGenerateRequest(request);
-    return orig_dataTaskWithRequestOnly(self, _cmd, finalReq);
+    return orig_dataTaskWithRequest(self, _cmd, request, wrapped);
 }
 
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
@@ -351,7 +304,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
 
     if (!ShouldSkipURL(urlStr) && (buf.length > 0 || IsRevenueCatCustomerInfoURL(urlStr)) &&
         recvVal && [task isKindOfClass:[NSURLSessionDataTask class]]) {
-        NSData *patched = PatchSubscriptionJSON(buf, urlStr, task.response);
+        NSData *patched = PatchSubscriptionJSON(buf, urlStr);
         DidReceiveDataImp origRecv = (DidReceiveDataImp)[recvVal pointerValue];
         origRecv(self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched);
     }
@@ -415,7 +368,7 @@ static void InitClawdAIPass(void) {
         gTaskBuffers = [NSMutableDictionary dictionary];
         gLock = [[NSLock alloc] init];
 
-        RebaseLog(@"=== ClawdAI_Bypass v11 (Safety Check) загружен ===");
+        RebaseLog(@"=== ClawdAI_Bypass v12 (Clean Release) загружен ===");
         ClearRevenueCatCache();
 
         Class sessionCls = objc_getClass("NSURLSession");
@@ -424,12 +377,6 @@ static void InitClawdAIPass(void) {
             if (m1) {
                 orig_dataTaskWithRequest = (DataTaskReqImp)method_getImplementation(m1);
                 method_setImplementation(m1, (IMP)hook_dataTaskWithRequest);
-            }
-
-            Method m1Only = class_getInstanceMethod(sessionCls, @selector(dataTaskWithRequest:));
-            if (m1Only) {
-                orig_dataTaskWithRequestOnly = (DataTaskReqOnlyImp)method_getImplementation(m1Only);
-                method_setImplementation(m1Only, (IMP)hook_dataTaskWithRequestOnly);
             }
 
             Class sessionMeta = object_getClass((id)sessionCls);
