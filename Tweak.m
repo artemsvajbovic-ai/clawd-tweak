@@ -81,9 +81,10 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         BypassLog(@"NET_ERR [%ld] %@ -> %@", (long)error.code, urlStr, error.localizedDescription);
     }
 
+    // Логируем абсолютно все ответы (включая /api/profile)
     if (statusCode >= 400 && statusCode <= 599) {
         BypassLog(@"ERR_RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
-    } else if (![path isEqualToString:@"/api/profile"]) {
+    } else {
         BypassLog(@"RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
     }
 
@@ -123,15 +124,28 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
     // 3. /api/profile
     if ([path containsString:@"/api/profile"] && ![path containsString:@"/voice"]) {
         root[@"role"] = @"admin";
-        root[@"subscription"] = [@{
-            @"active": @YES,
-            @"status": @"active",
-            @"started_at": @"2026-01-01T00:00:00.000000",
-            @"ends_at": @"2099-12-31T23:59:59.000000",
-            @"auto_renew": @YES,
-            @"provider": @"app_store",
-            @"days_left": @9999
-        } mutableCopy];
+        root[@"is_pro"] = @YES;
+        root[@"has_active_subscription"] = @YES;
+        root[@"subscription_active"] = @YES;
+        root[@"voice_enabled"] = @YES;
+        root[@"can_use_voice"] = @YES;
+
+        NSMutableDictionary *sub = [root[@"subscription"] isKindOfClass:[NSMutableDictionary class]]
+            ? root[@"subscription"]
+            : [NSMutableDictionary new];
+
+        sub[@"active"] = @YES;
+        sub[@"is_active"] = @YES;
+        sub[@"status"] = @"active";
+        sub[@"plan"] = @"pro";
+        sub[@"tier"] = @"pro";
+        sub[@"started_at"] = @"2026-01-01T00:00:00.000000";
+        sub[@"ends_at"] = @"2099-12-31T23:59:59.000000";
+        sub[@"expires_at"] = @"2099-12-31T23:59:59.000000";
+        sub[@"auto_renew"] = @YES;
+        sub[@"provider"] = @"app_store";
+        sub[@"days_left"] = @9999;
+        root[@"subscription"] = sub;
 
         root[@"chars_remaining"] = @999999;
         root[@"char_limit"] = @999999;
@@ -167,9 +181,7 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
     if (modified) {
         NSData *patchedData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
         if (patchedData) {
-            if (![path isEqualToString:@"/api/profile"]) {
-                BypassLog(@"PATCHED [%@] -> %@", urlStr, [[NSString alloc] initWithData:patchedData encoding:NSUTF8StringEncoding]);
-            }
+            BypassLog(@"PATCHED [%@] -> %@", urlStr, [[NSString alloc] initWithData:patchedData encoding:NSUTF8StringEncoding]);
             return patchedData;
         }
     }
@@ -288,7 +300,7 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v10 (Full HTTP/4xx-5xx/WS) Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v11 (Unfiltered /api/profile) Loaded ===");
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
