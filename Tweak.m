@@ -11,6 +11,7 @@ static IMP orig_dataTaskWithRequest_delegate = NULL;
 static IMP orig_wsTaskWithRequest = NULL;
 static IMP orig_wsTaskWithURL = NULL;
 static IMP orig_sessionWithConfig = NULL;
+static IMP orig_rctSendRequest = NULL;
 
 #pragma mark - Логирование
 
@@ -40,8 +41,20 @@ static void BypassLog(NSString *format, ...) {
 static BOOL IsNoisyPollingPath(NSString *path) {
     if (!path) return NO;
     return [path isEqualToString:@"/api/streak"] ||
-           [path isEqualToString:@"/api/awareness/state"] ||
-           [path isEqualToString:@"/api/profile"];
+           [path isEqualToString:@"/api/awareness/state"];
+}
+
+#pragma mark - Перехват RCTNetworking (React Native Bridge)
+
+static void hook_rctSendRequest(id self, SEL _cmd, NSDictionary *query, id responseSender) {
+    NSString *urlStr = query[@"url"] ?: @"<no-url>";
+    NSString *method = query[@"method"] ?: @"GET";
+    if (![urlStr containsString:@"/api/streak"] && ![urlStr containsString:@"/api/awareness/state"]) {
+        BypassLog(@"RCT_NET %@ %@ | data=%@", method, urlStr, query[@"data"] ?: @"{}");
+    }
+    if (orig_rctSendRequest) {
+        ((void (*)(id, SEL, id, id))orig_rctSendRequest)(self, _cmd, query, responseSender);
+    }
 }
 
 #pragma mark - Перехват HTTP & WebSocket NSURLSession
@@ -51,7 +64,7 @@ static void LogOutgoingRequest(NSURLRequest *request, NSString *tag) {
     if (!url.absoluteString) return;
 
     NSString *path = url.path ?: @"";
-    if (IsNoisyPollingPath(path)) return;
+    if (IsNoisyPollingPath(path) || [path isEqualToString:@"/api/profile"]) return;
 
     NSString *upgrade = [request valueForHTTPHeaderField:@"Upgrade"];
     BOOL isWS = (upgrade && [[upgrade lowercaseString] containsString:@"websocket"]) ||
@@ -84,7 +97,7 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         BypassLog(@"NET_ERR [%ld] %@ -> %@", (long)error.code, urlStr, error.localizedDescription);
     }
 
-    if (!IsNoisyPollingPath(path)) {
+    if (!IsNoisyPollingPath(path) && ![path isEqualToString:@"/api/profile"]) {
         if (statusCode >= 400 && statusCode <= 599) {
             BypassLog(@"ERR_RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
         } else {
@@ -100,7 +113,6 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
     NSMutableDictionary *root = (NSMutableDictionary *)jsonObj;
     BOOL modified = NO;
 
-    // 1. /api/check-auth
     if ([path containsString:@"check-auth"]) {
         root[@"role"] = @"admin";
         root[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
@@ -108,7 +120,6 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         modified = YES;
     }
 
-    // 2. /v1/subscriptions/status и /api/subscriptions/status
     if ([path containsString:@"subscriptions/status"]) {
         root[@"active"] = @YES;
         root[@"has_active_subscription"] = @YES;
@@ -125,7 +136,6 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         modified = YES;
     }
 
-    // 3. /v1/subscriptions/entitlements (КЛЮЧЕВОЙ ЭНДПОИНТ ИЗ HERMES BUNDLE!)
     if ([path containsString:@"subscriptions/entitlements"]) {
         NSDictionary *entitlementItem = @{
             @"id": @"pro_monthly",
@@ -151,7 +161,6 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         modified = YES;
     }
 
-    // 4. /api/profile
     if ([path containsString:@"/api/profile"] && ![path containsString:@"/voice"]) {
         root[@"role"] = @"admin";
         root[@"is_pro"] = @YES;
@@ -210,13 +219,7 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
 
     if (modified) {
         NSData *patchedData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-        if (patchedData) {
-            if (!IsNoisyPollingPath(path)) {
-                NSString *patchedStr = [[NSString alloc] initWithData:patchedData encoding:NSUTF8StringEncoding];
-                BypassLog(@"PATCHED %@ -> %@", path, patchedStr);
-            }
-            return patchedData;
-        }
+        if (patchedData) return patchedData;
     }
 
     return originalData;
@@ -331,7 +334,17 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v16 (Entitlements + Clean Traffic Log) Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v17 (RCTNetworking + Entitlements) Loaded ===");
+
+    Class rctNetCls = objc_getClass("RCTNetworking");
+    if (rctNetCls) {
+        Method mRct = class_getInstanceMethod(rctNetCls, @selector(sendRequest:responseSender:));
+        if (mRct) {
+            orig_rctSendRequest = method_getImplementation(mRct);
+            method_setImplementation(mRct, (IMP)hook_rctSendRequest);
+            BypassLog(@"RCTNetworking hook installed");
+        }
+    }
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
