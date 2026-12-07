@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <StoreKit/StoreKit.h>
 #import <objc/runtime.h>
 
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers;
@@ -8,10 +9,7 @@ static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidCompleteMap;
 
 static IMP orig_dataTaskWithRequest = NULL;
 static IMP orig_sessionWithConfig = NULL;
-static IMP orig_wsTaskWithRequest = NULL;
-static IMP orig_wsTaskWithURL = NULL;
-static IMP orig_wsSendMessage = NULL;
-static IMP orig_wsReceiveMessage = NULL;
+static IMP orig_restoreCompletedTransactions = NULL;
 
 #pragma mark - Логирование
 
@@ -45,38 +43,13 @@ static void BypassLog(NSString *format, ...) {
     }
 }
 
-static void LogRequestDetails(NSURLRequest *request) {
-    NSString *urlStr = request.URL.absoluteString;
-    if (!urlStr || ![urlStr containsString:@"ai-friend.io"]) return;
-
-    NSString *method = request.HTTPMethod ?: @"GET";
-    if (request.HTTPBody.length > 0) {
-        NSString *bodyStr = [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding];
-        if (!bodyStr) {
-            bodyStr = [NSString stringWithFormat:@"<binary %lu bytes>", (unsigned long)request.HTTPBody.length];
-        }
-        BypassLog(@"REQ %@ [%@] BODY -> %@", method, request.URL.path, bodyStr);
-    } else if (![method isEqualToString:@"GET"]) {
-        BypassLog(@"REQ %@ [%@] <no body>", method, request.URL.path);
-    }
-}
-
-#pragma mark - Точечный патчинг ответов api.ai-friend.io
+#pragma mark - Патчинг ответов api.ai-friend.io
 
 static NSData *PatchAIFriendJSON(NSURL *url, NSInteger statusCode, NSData *originalData) {
     NSString *urlStr = url.absoluteString;
-    if (!urlStr) return originalData;
-    if (![urlStr containsString:@"ai-friend.io"]) return originalData;
+    if (!urlStr || ![urlStr containsString:@"ai-friend.io"]) return originalData;
 
     NSString *path = url.path ?: urlStr;
-    NSString *rawStr = originalData.length > 0 ? [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding] : @"<empty>";
-
-    if ([path containsString:@"legal-documents"] || [path containsString:@"onboarding-tips"]) {
-        BypassLog(@"HTTP %ld [%@]", (long)statusCode, path);
-    } else {
-        BypassLog(@"HTTP %ld [%@] -> %@", (long)statusCode, path, rawStr);
-    }
-
     if (originalData.length == 0) return originalData;
 
     id jsonObj = [NSJSONSerialization JSONObjectWithData:originalData options:NSJSONReadingMutableContainers error:nil];
@@ -87,21 +60,21 @@ static NSData *PatchAIFriendJSON(NSURL *url, NSInteger statusCode, NSData *origi
 
     // 1. /api/check-auth
     if ([path containsString:@"/api/check-auth"]) {
-        root[@"role"] = @"tester";
+        root[@"role"] = @"admin";
         root[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
         modified = YES;
     }
 
     // 2. /api/profile
     if ([path containsString:@"/api/profile"] && ![path containsString:@"/voice"]) {
-        root[@"role"] = @"tester";
+        root[@"role"] = @"admin";
         root[@"subscription"] = [@{
             @"active": @YES,
             @"status": @"active",
             @"started_at": @"2026-01-01T00:00:00.000000",
             @"ends_at": @"2099-12-31T23:59:59.000000",
             @"auto_renew": @YES,
-            @"provider": @"apple",
+            @"provider": @"app_store",
             @"days_left": @9999
         } mutableCopy];
 
@@ -120,6 +93,7 @@ static NSData *PatchAIFriendJSON(NSURL *url, NSInteger statusCode, NSData *origi
 
         if ([root[@"monthly_usage"] isKindOfClass:[NSMutableDictionary class]]) {
             NSMutableDictionary *mu = root[@"monthly_usage"];
+            mu[@"month_key"] = @"2026-12";
             mu[@"used_tokens"] = @0;
             mu[@"total_pool"] = @999999;
             mu[@"rollover_tokens"] = @999999;
@@ -135,16 +109,10 @@ static NSData *PatchAIFriendJSON(NSURL *url, NSInteger statusCode, NSData *origi
         modified = YES;
     }
 
-    // 3. /api/streak
-    if ([path containsString:@"/api/streak"]) {
-        root[@"extra_tokens"] = @999999;
-        modified = YES;
-    }
-
     if (modified) {
         NSData *patchedData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
         if (patchedData) {
-            BypassLog(@"PATCHED [%@] OK", path);
+            BypassLog(@"PATCHED [%@] -> %@", path, [[NSString alloc] initWithData:patchedData encoding:NSUTF8StringEncoding]);
             return patchedData;
         }
     }
@@ -152,50 +120,23 @@ static NSData *PatchAIFriendJSON(NSURL *url, NSInteger statusCode, NSData *origi
     return originalData;
 }
 
-#pragma mark - Перехват WebSocket
+#pragma mark - Перехват StoreKit (SKPaymentQueue)
 
-static NSURLSessionWebSocketTask *hook_wsTaskWithRequest(id self, SEL _cmd, NSURLRequest *request) {
-    BypassLog(@"WS CONNECT REQ -> %@ | Headers: %@", request.URL.absoluteString, request.allHTTPHeaderFields);
-    return ((NSURLSessionWebSocketTask *(*)(id, SEL, NSURLRequest *))orig_wsTaskWithRequest)(self, _cmd, request);
-}
-
-static NSURLSessionWebSocketTask *hook_wsTaskWithURL(id self, SEL _cmd, NSURL *url) {
-    BypassLog(@"WS CONNECT URL -> %@", url.absoluteString);
-    return ((NSURLSessionWebSocketTask *(*)(id, SEL, NSURL *))orig_wsTaskWithURL)(self, _cmd, url);
-}
-
-static void hook_wsSendMessage(id self, SEL _cmd, NSURLSessionWebSocketMessage *message, void (^completionHandler)(NSError *)) {
-    if (message.type == NSURLSessionWebSocketMessageTypeString) {
-        BypassLog(@"WS SEND STR -> %@", message.string);
-    } else {
-        BypassLog(@"WS SEND BIN -> %lu bytes", (unsigned long)message.data.length);
+static void hook_restoreCompletedTransactions(id self, SEL _cmd) {
+    BypassLog(@"SKPaymentQueue restoreCompletedTransactions called!");
+    if (orig_restoreCompletedTransactions) {
+        ((void (*)(id, SEL))orig_restoreCompletedTransactions)(self, _cmd);
     }
-    ((void (*)(id, SEL, id, id))orig_wsSendMessage)(self, _cmd, message, completionHandler);
 }
 
-static void hook_wsReceiveMessage(id self, SEL _cmd, void (^completionHandler)(NSURLSessionWebSocketMessage *, NSError *)) {
-    if (completionHandler) {
-        void (^wrapped)(NSURLSessionWebSocketMessage *, NSError *) = ^(NSURLSessionWebSocketMessage *msg, NSError *err) {
-            if (err) {
-                BypassLog(@"WS RECV ERR -> %@", err.localizedDescription);
-            } else if (msg.type == NSURLSessionWebSocketMessageTypeString) {
-                BypassLog(@"WS RECV STR -> %@", msg.string);
-            } else {
-                BypassLog(@"WS RECV BIN -> %lu bytes", (unsigned long)msg.data.length);
-            }
-            completionHandler(msg, err);
-        };
-        ((void (*)(id, SEL, id))orig_wsReceiveMessage)(self, _cmd, wrapped);
-        return;
-    }
-    ((void (*)(id, SEL, id))orig_wsReceiveMessage)(self, _cmd, completionHandler);
-}
-
-#pragma mark - Перехват HTTP NSURLSession и Delegates
+#pragma mark - Перехват HTTP NSURLSession
 
 static NSURLSessionDataTask *hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
     NSURL *url = request.URL;
-    LogRequestDetails(request);
+    if ([url.absoluteString containsString:@"ai-friend.io"] && ![request.HTTPMethod isEqualToString:@"GET"]) {
+        NSString *body = request.HTTPBody ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding] : @"<empty>";
+        BypassLog(@"REQ %@ %@ | Body: %@", request.HTTPMethod, url.path, body);
+    }
 
     if (completionHandler) {
         void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -218,7 +159,6 @@ static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLS
         if (!buffer) {
             buffer = [NSMutableData data];
             gTaskBuffers[taskKey] = buffer;
-            LogRequestDetails(dataTask.currentRequest ?: dataTask.originalRequest);
         }
         [buffer appendData:data];
         [gLock unlock];
@@ -288,7 +228,7 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v5 Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v6 Loaded ===");
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
@@ -303,30 +243,9 @@ static void InitAIFriendBypass(void) {
         method_setImplementation(mDataTask, (IMP)hook_dataTaskWithRequest);
     }
 
-    // Хуки WebSocket на NSURLSession
-    Method mWsReq = class_getInstanceMethod(sessionClass, @selector(webSocketTaskWithRequest:));
-    if (mWsReq) {
-        orig_wsTaskWithRequest = method_getImplementation(mWsReq);
-        method_setImplementation(mWsReq, (IMP)hook_wsTaskWithRequest);
-    }
-    Method mWsUrl = class_getInstanceMethod(sessionClass, @selector(webSocketTaskWithURL:));
-    if (mWsUrl) {
-        orig_wsTaskWithURL = method_getImplementation(mWsUrl);
-        method_setImplementation(mWsUrl, (IMP)hook_wsTaskWithURL);
-    }
-
-    // Хуки отправки/приёма сообщений WebSocket
-    Class wsTaskClass = objc_getClass("__NSURLSessionWebSocketTask") ?: objc_getClass("NSURLSessionWebSocketTask");
-    if (wsTaskClass) {
-        Method mSend = class_getInstanceMethod(wsTaskClass, @selector(sendMessage:completionHandler:));
-        if (mSend) {
-            orig_wsSendMessage = method_getImplementation(mSend);
-            method_setImplementation(mSend, (IMP)hook_wsSendMessage);
-        }
-        Method mRecv = class_getInstanceMethod(wsTaskClass, @selector(receiveMessageWithCompletionHandler:));
-        if (mRecv) {
-            orig_wsReceiveMessage = method_getImplementation(mRecv);
-            method_setImplementation(mRecv, (IMP)hook_wsReceiveMessage);
-        }
+    Method mRestore = class_getInstanceMethod(objc_getClass("SKPaymentQueue"), @selector(restoreCompletedTransactions));
+    if (mRestore) {
+        orig_restoreCompletedTransactions = method_getImplementation(mRestore);
+        method_setImplementation(mRestore, (IMP)hook_restoreCompletedTransactions);
     }
 }
