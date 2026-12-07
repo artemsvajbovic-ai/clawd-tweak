@@ -43,10 +43,22 @@ static void BypassLog(NSString *format, ...) {
 
 #pragma mark - Точечный патчинг ответов api.ai-friend.io
 
-static NSData *PatchAIFriendJSON(NSURL *url, NSData *originalData) {
+static NSData *PatchAIFriendJSON(NSURL *url, NSInteger statusCode, NSData *originalData) {
     NSString *urlStr = url.absoluteString;
-    if (!urlStr || originalData.length == 0) return originalData;
+    if (!urlStr) return originalData;
     if (![urlStr containsString:@"ai-friend.io"]) return originalData;
+
+    NSString *path = url.path ?: urlStr;
+    NSString *rawStr = originalData.length > 0 ? [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding] : @"<empty>";
+
+    // Логируем все запросы, кроме длинных текстов legal-documents и onboarding-tips
+    if ([path containsString:@"legal-documents"] || [path containsString:@"onboarding-tips"]) {
+        BypassLog(@"HTTP %ld [%@]", (long)statusCode, path);
+    } else {
+        BypassLog(@"HTTP %ld [%@] -> %@", (long)statusCode, path, rawStr);
+    }
+
+    if (originalData.length == 0) return originalData;
 
     id jsonObj = [NSJSONSerialization JSONObjectWithData:originalData options:NSJSONReadingMutableContainers error:nil];
     if (![jsonObj isKindOfClass:[NSMutableDictionary class]]) return originalData;
@@ -54,20 +66,26 @@ static NSData *PatchAIFriendJSON(NSURL *url, NSData *originalData) {
     NSMutableDictionary *root = (NSMutableDictionary *)jsonObj;
     BOOL modified = NO;
 
-    // 1. Патчинг /api/profile
-    if ([urlStr containsString:@"/api/profile"]) {
-        // Активируем объект subscription
+    // 1. Патчинг /api/check-auth
+    if ([path containsString:@"/api/check-auth"]) {
+        root[@"role"] = @"tester";
+        root[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
+        modified = YES;
+    }
+
+    // 2. Патчинг /api/profile
+    if ([path containsString:@"/api/profile"] && ![path containsString:@"/voice"]) {
+        root[@"role"] = @"tester";
         root[@"subscription"] = [@{
             @"active": @YES,
             @"status": @"active",
-            @"started_at": @"2026-01-01T00:00:00Z",
-            @"ends_at": @"2099-12-31T23:59:59Z",
+            @"started_at": @"2026-01-01T00:00:00.000000",
+            @"ends_at": @"2099-12-31T23:59:59.000000",
             @"auto_renew": @YES,
             @"provider": @"apple",
             @"days_left": @9999
         } mutableCopy];
 
-        // Выставляем лимиты и остатки (не трогая used_tokens и tokens_frozen)
         root[@"chars_remaining"] = @999999;
         root[@"char_limit"] = @999999;
         root[@"extra_tokens"] = @999999;
@@ -98,22 +116,16 @@ static NSData *PatchAIFriendJSON(NSURL *url, NSData *originalData) {
         modified = YES;
     }
 
-    // 2. Патчинг /api/streak
-    if ([urlStr containsString:@"/api/streak"]) {
+    // 3. Патчинг /api/streak
+    if ([path containsString:@"/api/streak"]) {
         root[@"extra_tokens"] = @999999;
         modified = YES;
-    }
-
-    // 3. Патчинг /api/voices (если у голосов есть флаги locked / is_pro / premium_only)
-    if ([urlStr containsString:@"/api/voices"]) {
-        NSString *rawVoices = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
-        BypassLog(@"RAW [/api/voices] -> %@", rawVoices);
     }
 
     if (modified) {
         NSData *patchedData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
         if (patchedData) {
-            BypassLog(@"PATCHED [%@] OK", url.path);
+            BypassLog(@"PATCHED [%@] OK", path);
             return patchedData;
         }
     }
@@ -125,10 +137,14 @@ static NSData *PatchAIFriendJSON(NSURL *url, NSData *originalData) {
 
 static NSURLSessionDataTask *hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
     NSURL *url = request.URL;
+    if ([url.absoluteString containsString:@"ai-friend.io"]) {
+        BypassLog(@"REQ %@ %@", request.HTTPMethod ?: @"GET", url.absoluteString);
+    }
 
     if (completionHandler) {
         void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSData *finalData = PatchAIFriendJSON(url, data);
+            NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            NSData *finalData = PatchAIFriendJSON(url, code, data);
             completionHandler(finalData, response, error);
         };
         return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig_dataTaskWithRequest)(self, _cmd, request, wrappedHandler);
@@ -169,7 +185,8 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
         [gTaskBuffers removeObjectForKey:taskKey];
         [gLock unlock];
 
-        NSData *patchedData = PatchAIFriendJSON(url, buffer);
+        NSInteger code = [dataTask.response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)dataTask.response).statusCode : 0;
+        NSData *patchedData = PatchAIFriendJSON(url, code, buffer);
         IMP origReceive = (IMP)[gOrigDidReceiveMap[clsKey] pointerValue];
         if (origReceive && patchedData) {
             ((void (*)(id, SEL, id, id, id))origReceive)(self, @selector(URLSession:dataTask:didReceiveData:), session, dataTask, patchedData);
@@ -214,7 +231,7 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v3 Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v4 Loaded ===");
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
