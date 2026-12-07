@@ -6,6 +6,7 @@ static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers;
 static NSLock *gLock;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidReceiveMap;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidCompleteMap;
+static BOOL gLoggedRawProfile = NO;
 
 static IMP orig_dataTaskWithRequest_block = NULL;
 static IMP orig_dataTaskWithRequest_delegate = NULL;
@@ -13,7 +14,6 @@ static IMP orig_wsTaskWithRequest = NULL;
 static IMP orig_wsTaskWithURL = NULL;
 static IMP orig_sessionWithConfig = NULL;
 
-// Оригинальные IMP для OpenIapModule
 static IMP orig_iap_fetchProducts = NULL;
 static IMP orig_iap_hasActiveSubs = NULL;
 static IMP orig_iap_getActiveSubs = NULL;
@@ -51,115 +51,90 @@ static void BypassLog(NSString *format, ...) {
     WriteToLogFile(@"aifriend_bypass.log", line);
 }
 
-#pragma mark - Извлечение строк из Hermes JS Bundle
+#pragma mark - Парсер таблицы строк Hermes (сплошные ASCII + UTF-16LE)
 
-static NSArray<NSString *> *ExtractPrintableStringsFromRange(const uint8_t *bytes, size_t start, size_t end, size_t minLen, size_t maxLen) {
-    NSMutableArray<NSString *> *results = [NSMutableArray array];
-    size_t i = start;
-    while (i < end) {
-        // Ищем непрерывные последовательности печатных ASCII / UTF-8 байтов
+static void DumpHermesBundleStrings(void) {
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    NSString *fullPath = [bundlePath stringByAppendingPathComponent:@"main.jsbundle"];
+    NSData *bundleData = [NSData dataWithContentsOfFile:fullPath options:NSDataReadingMappedIfSafe error:nil];
+    if (!bundleData || bundleData.length == 0) {
+        BypassLog(@"JS Bundle not found at %@", fullPath);
+        return;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)bundleData.bytes;
+    size_t totalLen = bundleData.length;
+
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"=== AIFriend Hermes String Table Dump (%lu bytes) ===\n\n", (unsigned long)totalLen];
+
+    // 1. Ищем UTF-16LE строку "Подписка" (в Hermes не-ASCII строки лежат в UTF-16LE)
+    NSData *needleUTF16 = [@"Подписка" dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
+    NSRange foundU16 = [bundleData rangeOfData:needleUTF16 options:0 range:NSMakeRange(0, totalLen)];
+    if (foundU16.location != NSNotFound) {
+        size_t start = foundU16.location > 4096 ? (foundU16.location - 4096) & ~1UL : 0;
+        size_t end = (foundU16.location + 8192 < totalLen) ? (foundU16.location + 8192) & ~1UL : totalLen & ~1UL;
+        NSData *slice = [NSData dataWithBytes:(bytes + start) length:(end - start)];
+        NSString *u16Text = [[NSString alloc] initWithData:slice encoding:NSUTF16LittleEndianStringEncoding];
+        [out appendFormat:@"--- UTF-16LE CONTEXT AROUND 'Подписка' (offset %lu) ---\n%@\n\n",
+         (unsigned long)foundU16.location, u16Text ?: @"<decode failed>"];
+    }
+
+    // 2. В Hermes ASCII-таблица строк идёт сплошным потоком без '\0'.
+    // Извлекаем все сплошные ASCII-блоки длиной >= 32 байт и ищем в них ключевые подстроки с контекстом ±80 символов!
+    NSArray<NSString *> *keywords = @[
+        @"/api/", @"ws://", @"wss://", @"livekit", @"subscrip", @"hasActive",
+        @"has_active", @"is_pro", @"isPro", @"entitlement", @"OpenIap",
+        @"voice", @"can_use", @"chat/sessions", @"messages", @"quota", @"limit"
+    ];
+
+    NSMutableSet<NSString *> *snippets = [NSMutableSet set];
+    size_t i = 0;
+    while (i < totalLen) {
         size_t seqStart = i;
-        while (i < end) {
-            uint8_t c = bytes[i];
-            if ((c >= 32 && c <= 126) || c >= 0xC2) {
-                i++;
-            } else {
-                break;
-            }
+        while (i < totalLen && bytes[i] >= 32 && bytes[i] <= 126) {
+            i++;
         }
         size_t len = i - seqStart;
-        if (len >= minLen && len <= maxLen) {
-            NSString *s = [[NSString alloc] initWithBytes:(bytes + seqStart) length:len encoding:NSUTF8StringEncoding];
-            if (s.length >= minLen) {
-                [results addObject:s];
+        if (len >= 64) {
+            NSString *chunk = [[NSString alloc] initWithBytes:(bytes + seqStart) length:len encoding:NSASCIIStringEncoding];
+            if (chunk) {
+                for (NSString *kw in keywords) {
+                    NSRange searchRange = NSMakeRange(0, chunk.length);
+                    while (searchRange.location < chunk.length) {
+                        NSRange r = [chunk rangeOfString:kw options:NSCaseInsensitiveSearch range:searchRange];
+                        if (r.location == NSNotFound) break;
+
+                        NSUInteger ctxStart = r.location > 60 ? r.location - 60 : 0;
+                        NSUInteger ctxEnd = MIN(chunk.length, r.location + r.length + 100);
+                        NSString *snip = [chunk substringWithRange:NSMakeRange(ctxStart, ctxEnd - ctxStart)];
+                        [snippets addObject:snip];
+
+                        searchRange.location = r.location + r.length;
+                        searchRange.length = chunk.length - searchRange.location;
+                    }
+                }
             }
         }
         i++;
     }
-    return results;
-}
 
-static void DumpHermesBundleStrings(void) {
-    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:bundlePath];
-
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"=== AIFriend Hermes JS Bundle Strings (%@) ===\n\n", [NSDate date]];
-
-    NSString *relPath = nil;
-    while ((relPath = [enumerator nextObject])) {
-        if (![relPath.lowercaseString hasSuffix:@".jsbundle"] &&
-            ![relPath.lowercaseString hasSuffix:@".bundle"] &&
-            ![relPath.lowercaseString hasSuffix:@".hbc"]) {
-            continue;
-        }
-
-        NSString *fullPath = [bundlePath stringByAppendingPathComponent:relPath];
-        NSData *bundleData = [NSData dataWithContentsOfFile:fullPath options:NSDataReadingMappedIfSafe error:nil];
-        if (!bundleData || bundleData.length == 0) continue;
-
-        [out appendFormat:@"Found bundle: %@ (%lu bytes)\n\n", relPath, (unsigned long)bundleData.length];
-
-        const uint8_t *bytes = (const uint8_t *)bundleData.bytes;
-        size_t totalLen = bundleData.length;
-
-        // 1. Ищем вхождение UTF-8 строки "Подписка не активна" и выгружаем ±32 КБ соседних строк из таблицы строк Hermes
-        NSData *needleSub = [@"Подписка не активна" dataUsingEncoding:NSUTF8StringEncoding];
-        NSRange foundRange = [bundleData rangeOfData:needleSub options:0 range:NSMakeRange(0, totalLen)];
-        if (foundRange.location != NSNotFound) {
-            size_t center = foundRange.location;
-            size_t winStart = center > 32768 ? center - 32768 : 0;
-            size_t winEnd = (center + 32768 < totalLen) ? (center + 32768) : totalLen;
-            [out appendFormat:@"--- CONTEXT AROUND 'Подписка не активна' (offset %zu) ---\n", center];
-            NSArray<NSString *> *ctxStrings = ExtractPrintableStringsFromRange(bytes, winStart, winEnd, 3, 240);
-            for (NSString *s in ctxStrings) {
-                [out appendFormat:@"  %@\n", s];
-            }
-            [out appendString:@"\n"];
-        } else {
-            [out appendString:@"Note: UTF-8 'Подписка не активна' not found directly (may be UTF-16LE in Hermes).\n\n"];
-        }
-
-        // 2. Проходим по всему бандлу и собираем уникальные API-эндпоинты, WS-ссылки, SKU и ключи подписки
-        [out appendString:@"--- ALL API / WS / SUBSCRIPTION / VOICE / IAP STRINGS IN BUNDLE ---\n"];
-        NSMutableSet<NSString *> *seen = [NSMutableSet set];
-        NSArray<NSString *> *allStrings = ExtractPrintableStringsFromRange(bytes, 0, totalLen, 4, 240);
-        for (NSString *s in allStrings) {
-            if ([seen containsObject:s]) continue;
-            NSString *low = s.lowercaseString;
-            if ([low containsString:@"/api/"] ||
-                [low containsString:@"ws://"] ||
-                [low containsString:@"wss://"] ||
-                [low containsString:@"ai-friend"] ||
-                [low containsString:@"livekit"] ||
-                [low containsString:@"webrtc"] ||
-                [low containsString:@"subscrip"] ||
-                [low containsString:@"hasactive"] ||
-                [low containsString:@"has_active"] ||
-                [low containsString:@"is_pro"] ||
-                [low containsString:@"ispro"] ||
-                [low containsString:@"entitlement"] ||
-                [low containsString:@"openiap"] ||
-                [low containsString:@"expo-iap"] ||
-                [low containsString:@"voice_"] ||
-                [low containsString:@"can_use"] ||
-                [low containsString:@"подписк"]) {
-                [seen addObject:s];
-                [out appendFormat:@"  \"%@\"\n", s];
-            }
-        }
+    [out appendFormat:@"--- MATCHED HERMES ASCII CONTEXTS (%lu items) ---\n", (unsigned long)snippets.count];
+    NSArray<NSString *> *sorted = [[snippets allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *s in sorted) {
+        [out appendFormat:@"  %@\n", s];
     }
 
     NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     if (paths.firstObject) {
         NSString *outPath = [paths.firstObject stringByAppendingPathComponent:@"aifriend_js_strings.log"];
         [out writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        BypassLog(@"JS Bundle strings saved to aifriend_js_strings.log (%lu bytes)", (unsigned long)out.length);
+        BypassLog(@"Hermes strings saved to aifriend_js_strings.log (%lu bytes, %lu snippets)",
+                  (unsigned long)out.length, (unsigned long)sorted.count);
     }
 }
 
-#pragma mark - Перехват OpenIapModule (StoreKit / ExpoIAP)
+#pragma mark - Перехват OpenIapModule
 
 static void hook_iap_fetchProducts(id self, SEL _cmd, id skus, id type, void (^completion)(id, id)) {
     BypassLog(@"IAP [fetchProducts] skus=%@ type=%@", skus, type);
@@ -167,9 +142,7 @@ static void hook_iap_fetchProducts(id self, SEL _cmd, id skus, id type, void (^c
         BypassLog(@"IAP [fetchProducts RESP] result=%@ error=%@", result, error);
         if (completion) completion(result, error);
     };
-    if (orig_iap_fetchProducts) {
-        ((void (*)(id, SEL, id, id, id))orig_iap_fetchProducts)(self, _cmd, skus, type, wrapped);
-    }
+    if (orig_iap_fetchProducts) ((void (*)(id, SEL, id, id, id))orig_iap_fetchProducts)(self, _cmd, skus, type, wrapped);
 }
 
 static void hook_iap_hasActiveSubs(id self, SEL _cmd, void (^completion)(id, id)) {
@@ -178,9 +151,7 @@ static void hook_iap_hasActiveSubs(id self, SEL _cmd, void (^completion)(id, id)
         BypassLog(@"IAP [hasActiveSubscriptions ORIG] result=%@ error=%@", result, error);
         if (completion) completion(result, error);
     };
-    if (orig_iap_hasActiveSubs) {
-        ((void (*)(id, SEL, id))orig_iap_hasActiveSubs)(self, _cmd, wrapped);
-    }
+    if (orig_iap_hasActiveSubs) ((void (*)(id, SEL, id))orig_iap_hasActiveSubs)(self, _cmd, wrapped);
 }
 
 static void hook_iap_getActiveSubs(id self, SEL _cmd, void (^completion)(id, id)) {
@@ -189,9 +160,7 @@ static void hook_iap_getActiveSubs(id self, SEL _cmd, void (^completion)(id, id)
         BypassLog(@"IAP [getActiveSubscriptions ORIG] result=%@ error=%@", result, error);
         if (completion) completion(result, error);
     };
-    if (orig_iap_getActiveSubs) {
-        ((void (*)(id, SEL, id))orig_iap_getActiveSubs)(self, _cmd, wrapped);
-    }
+    if (orig_iap_getActiveSubs) ((void (*)(id, SEL, id))orig_iap_getActiveSubs)(self, _cmd, wrapped);
 }
 
 static void hook_iap_getAvailPurchases(id self, SEL _cmd, void (^completion)(id, id)) {
@@ -200,9 +169,7 @@ static void hook_iap_getAvailPurchases(id self, SEL _cmd, void (^completion)(id,
         BypassLog(@"IAP [getAvailablePurchases ORIG] result=%@ error=%@", result, error);
         if (completion) completion(result, error);
     };
-    if (orig_iap_getAvailPurchases) {
-        ((void (*)(id, SEL, id))orig_iap_getAvailPurchases)(self, _cmd, wrapped);
-    }
+    if (orig_iap_getAvailPurchases) ((void (*)(id, SEL, id))orig_iap_getAvailPurchases)(self, _cmd, wrapped);
 }
 
 static void hook_iap_getAvailPurchasesOpts(id self, SEL _cmd, id options, void (^completion)(id, id)) {
@@ -211,9 +178,7 @@ static void hook_iap_getAvailPurchasesOpts(id self, SEL _cmd, id options, void (
         BypassLog(@"IAP [getAvailablePurchasesWithOptions ORIG] result=%@ error=%@", result, error);
         if (completion) completion(result, error);
     };
-    if (orig_iap_getAvailPurchasesOpts) {
-        ((void (*)(id, SEL, id, id))orig_iap_getAvailPurchasesOpts)(self, _cmd, options, wrapped);
-    }
+    if (orig_iap_getAvailPurchasesOpts) ((void (*)(id, SEL, id, id))orig_iap_getAvailPurchasesOpts)(self, _cmd, options, wrapped);
 }
 
 static void hook_iap_subStatusSku(id self, SEL _cmd, id sku, void (^completion)(id, id)) {
@@ -222,9 +187,7 @@ static void hook_iap_subStatusSku(id self, SEL _cmd, id sku, void (^completion)(
         BypassLog(@"IAP [subscriptionStatusIOSWithSku ORIG] sku=%@ result=%@ error=%@", sku, result, error);
         if (completion) completion(result, error);
     };
-    if (orig_iap_subStatusSku) {
-        ((void (*)(id, SEL, id, id))orig_iap_subStatusSku)(self, _cmd, sku, wrapped);
-    }
+    if (orig_iap_subStatusSku) ((void (*)(id, SEL, id, id))orig_iap_subStatusSku)(self, _cmd, sku, wrapped);
 }
 
 static void hook_iap_entitlementSku(id self, SEL _cmd, id sku, void (^completion)(id, id)) {
@@ -233,17 +196,12 @@ static void hook_iap_entitlementSku(id self, SEL _cmd, id sku, void (^completion
         BypassLog(@"IAP [currentEntitlementIOSWithSku ORIG] sku=%@ result=%@ error=%@", sku, result, error);
         if (completion) completion(result, error);
     };
-    if (orig_iap_entitlementSku) {
-        ((void (*)(id, SEL, id, id))orig_iap_entitlementSku)(self, _cmd, sku, wrapped);
-    }
+    if (orig_iap_entitlementSku) ((void (*)(id, SEL, id, id))orig_iap_entitlementSku)(self, _cmd, sku, wrapped);
 }
 
 static void InstallOpenIapHooks(void) {
     Class iapCls = objc_getClass("OpenIapModule");
-    if (!iapCls) {
-        BypassLog(@"IAP: OpenIapModule class not found");
-        return;
-    }
+    if (!iapCls) return;
 
     Method m1 = class_getInstanceMethod(iapCls, @selector(fetchProductsWithSkus:type:completion:));
     if (m1) { orig_iap_fetchProducts = method_getImplementation(m1); method_setImplementation(m1, (IMP)hook_iap_fetchProducts); }
@@ -265,8 +223,6 @@ static void InstallOpenIapHooks(void) {
 
     Method m7 = class_getInstanceMethod(iapCls, @selector(currentEntitlementIOSWithSku:completion:));
     if (m7) { orig_iap_entitlementSku = method_getImplementation(m7); method_setImplementation(m7, (IMP)hook_iap_entitlementSku); }
-
-    BypassLog(@"IAP: OpenIapModule hooks installed");
 }
 
 #pragma mark - Перехват HTTP & WebSocket NSURLSession
@@ -284,12 +240,11 @@ static void LogOutgoingRequest(NSURLRequest *request, NSString *tag) {
         ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding]
         : @"<empty>";
 
-    BypassLog(@"REQ [%@]%@ %@ %@ | Headers: %@ | Body: %@",
+    BypassLog(@"REQ [%@]%@ %@ %@ | Body: %@",
               tag,
               wsMarker,
               request.HTTPMethod ?: @"GET",
               url.absoluteString,
-              request.allHTTPHeaderFields ?: @{},
               body ?: @"<binary>");
 }
 
@@ -306,9 +261,14 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         BypassLog(@"NET_ERR [%ld] %@ -> %@", (long)error.code, urlStr, error.localizedDescription);
     }
 
-    if (statusCode >= 400 && statusCode <= 599) {
+    if ([path isEqualToString:@"/api/profile"]) {
+        if (!gLoggedRawProfile) {
+            gLoggedRawProfile = YES;
+            BypassLog(@"RAW_PROFILE [%ld] -> %@", (long)statusCode, rawBody ?: @"<binary>");
+        }
+    } else if (statusCode >= 400 && statusCode <= 599) {
         BypassLog(@"ERR_RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
-    } else if (![path isEqualToString:@"/api/profile"]) {
+    } else {
         BypassLog(@"RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
     }
 
@@ -516,7 +476,7 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v14 (OpenIAP Hook + Hermes Bundle Scanner) Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v15 Loaded ===");
 
     InstallOpenIapHooks();
 
