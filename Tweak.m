@@ -6,7 +6,10 @@ static NSLock *gLock;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidReceiveMap;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidCompleteMap;
 
-static IMP orig_dataTaskWithRequest = NULL;
+static IMP orig_dataTaskWithRequest_block = NULL;
+static IMP orig_dataTaskWithRequest_delegate = NULL;
+static IMP orig_wsTaskWithRequest = NULL;
+static IMP orig_wsTaskWithURL = NULL;
 static IMP orig_sessionWithConfig = NULL;
 
 #pragma mark - Логирование
@@ -41,9 +44,31 @@ static void BypassLog(NSString *format, ...) {
     }
 }
 
+static void LogOutgoingRequest(NSURLRequest *request, NSString *tag) {
+    NSURL *url = request.URL;
+    if (!url.absoluteString) return;
+
+    NSString *upgrade = [request valueForHTTPHeaderField:@"Upgrade"];
+    BOOL isWS = (upgrade && [[upgrade lowercaseString] containsString:@"websocket"]) ||
+                [url.scheme.lowercaseString hasPrefix:@"ws"];
+
+    NSString *wsMarker = isWS ? @" [WS-HANDSHAKE]" : @"";
+    NSString *body = request.HTTPBody
+        ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding]
+        : @"<empty>";
+
+    BypassLog(@"REQ [%@]%@ %@ %@ | Headers: %@ | Body: %@",
+              tag,
+              wsMarker,
+              request.HTTPMethod ?: @"GET",
+              url.absoluteString,
+              request.allHTTPHeaderFields ?: @{},
+              body ?: @"<binary>");
+}
+
 #pragma mark - Патчинг и логирование всех ответов
 
-static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *originalData) {
+static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *originalData, NSError *error) {
     NSString *urlStr = url.absoluteString;
     if (!urlStr) return originalData;
 
@@ -52,8 +77,13 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         ? [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding]
         : @"<empty>";
 
-    // Логируем все ответы, кроме длинного повторного /api/profile
-    if (![path isEqualToString:@"/api/profile"]) {
+    if (error) {
+        BypassLog(@"NET_ERR [%ld] %@ -> %@", (long)error.code, urlStr, error.localizedDescription);
+    }
+
+    if (statusCode >= 400 && statusCode <= 599) {
+        BypassLog(@"ERR_RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
+    } else if (![path isEqualToString:@"/api/profile"]) {
         BypassLog(@"RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
     }
 
@@ -65,15 +95,16 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
     NSMutableDictionary *root = (NSMutableDictionary *)jsonObj;
     BOOL modified = NO;
 
-    // 1. /api/check-auth
-    if ([path containsString:@"/api/check-auth"]) {
+    // 1. /api/check-auth или /api/v1/auth/check-auth
+    if ([path containsString:@"check-auth"]) {
         root[@"role"] = @"admin";
         root[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
+        root[@"subscription_expires_at"] = @"2099-12-31T23:59:59Z";
         modified = YES;
     }
 
-    // 2. /v1/subscriptions/status (новый найденный эндпоинт)
-    if ([path containsString:@"/subscriptions/status"]) {
+    // 2. /subscriptions/status
+    if ([path containsString:@"subscriptions/status"]) {
         root[@"active"] = @YES;
         root[@"has_active_subscription"] = @YES;
         root[@"hasActiveSubscription"] = @YES;
@@ -146,25 +177,37 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
     return originalData;
 }
 
-#pragma mark - Перехват HTTP NSURLSession
+#pragma mark - Перехват HTTP & WebSocket NSURLSession
 
-static NSURLSessionDataTask *hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+static NSURLSessionDataTask *hook_dataTaskWithRequest_block(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+    LogOutgoingRequest(request, @"BLOCK");
     NSURL *url = request.URL;
-    if (url.absoluteString && ![url.path isEqualToString:@"/api/profile"]) {
-        NSString *body = request.HTTPBody ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding] : @"<empty>";
-        BypassLog(@"REQ %@ %@ | Body: %@", request.HTTPMethod, url.absoluteString, body);
-    }
 
     if (completionHandler) {
         void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
             NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-            NSData *finalData = ProcessNetworkResponse(url, code, data);
+            NSData *finalData = ProcessNetworkResponse(url, code, data, error);
             completionHandler(finalData, response, error);
         };
-        return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig_dataTaskWithRequest)(self, _cmd, request, wrappedHandler);
+        return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig_dataTaskWithRequest_block)(self, _cmd, request, wrappedHandler);
     }
 
-    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig_dataTaskWithRequest)(self, _cmd, request, completionHandler);
+    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig_dataTaskWithRequest_block)(self, _cmd, request, completionHandler);
+}
+
+static NSURLSessionDataTask *hook_dataTaskWithRequest_delegate(id self, SEL _cmd, NSURLRequest *request) {
+    LogOutgoingRequest(request, @"DELEGATE");
+    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))orig_dataTaskWithRequest_delegate)(self, _cmd, request);
+}
+
+static id hook_wsTaskWithRequest(id self, SEL _cmd, NSURLRequest *request) {
+    LogOutgoingRequest(request, @"WS-TASK");
+    return ((id (*)(id, SEL, NSURLRequest *))orig_wsTaskWithRequest)(self, _cmd, request);
+}
+
+static id hook_wsTaskWithURL(id self, SEL _cmd, NSURL *url) {
+    BypassLog(@"REQ [WS-URL] [WS-HANDSHAKE] %@", url.absoluteString);
+    return ((id (*)(id, SEL, NSURL *))orig_wsTaskWithURL)(self, _cmd, url);
 }
 
 static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
@@ -200,7 +243,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
         [gLock unlock];
 
         NSInteger code = [dataTask.response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)dataTask.response).statusCode : 0;
-        NSData *patchedData = ProcessNetworkResponse(url, code, buffer);
+        NSData *patchedData = ProcessNetworkResponse(url, code, buffer, error);
         IMP origReceive = (IMP)[gOrigDidReceiveMap[clsKey] pointerValue];
         if (origReceive && patchedData) {
             ((void (*)(id, SEL, id, id, id))origReceive)(self, @selector(URLSession:dataTask:didReceiveData:), session, dataTask, patchedData);
@@ -245,7 +288,7 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v9 Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v10 (Full HTTP/4xx-5xx/WS) Loaded ===");
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
@@ -254,9 +297,28 @@ static void InitAIFriendBypass(void) {
     }
 
     Class sessionClass = objc_getClass("__NSURLSessionLocal") ?: objc_getClass("NSURLSession");
-    Method mDataTask = class_getInstanceMethod(sessionClass, @selector(dataTaskWithRequest:completionHandler:));
-    if (mDataTask) {
-        orig_dataTaskWithRequest = method_getImplementation(mDataTask);
-        method_setImplementation(mDataTask, (IMP)hook_dataTaskWithRequest);
+
+    Method mDataTaskBlock = class_getInstanceMethod(sessionClass, @selector(dataTaskWithRequest:completionHandler:));
+    if (mDataTaskBlock) {
+        orig_dataTaskWithRequest_block = method_getImplementation(mDataTaskBlock);
+        method_setImplementation(mDataTaskBlock, (IMP)hook_dataTaskWithRequest_block);
+    }
+
+    Method mDataTaskDel = class_getInstanceMethod(sessionClass, @selector(dataTaskWithRequest:));
+    if (mDataTaskDel) {
+        orig_dataTaskWithRequest_delegate = method_getImplementation(mDataTaskDel);
+        method_setImplementation(mDataTaskDel, (IMP)hook_dataTaskWithRequest_delegate);
+    }
+
+    Method mWsReq = class_getInstanceMethod(sessionClass, @selector(webSocketTaskWithRequest:));
+    if (mWsReq) {
+        orig_wsTaskWithRequest = method_getImplementation(mWsReq);
+        method_setImplementation(mWsReq, (IMP)hook_wsTaskWithRequest);
+    }
+
+    Method mWsUrl = class_getInstanceMethod(sessionClass, @selector(webSocketTaskWithURL:));
+    if (mWsUrl) {
+        orig_wsTaskWithURL = method_getImplementation(mWsUrl);
+        method_setImplementation(mWsUrl, (IMP)hook_wsTaskWithURL);
     }
 }
