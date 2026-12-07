@@ -11,22 +11,8 @@ static IMP orig_dataTaskWithRequest_delegate = NULL;
 static IMP orig_wsTaskWithRequest = NULL;
 static IMP orig_wsTaskWithURL = NULL;
 static IMP orig_sessionWithConfig = NULL;
-
-static void WriteFileInDocs(NSString *filename, NSString *text, BOOL append) {
-    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if (!paths.firstObject) return;
-    NSString *fullPath = [paths.firstObject stringByAppendingPathComponent:filename];
-    if (append) {
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:fullPath];
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh closeFile];
-            return;
-        }
-    }
-    [text writeToFile:fullPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-}
+static IMP orig_wsConnect = NULL;
+static IMP orig_wsSend = NULL;
 
 static void BypassLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void BypassLog(NSString *format, ...) {
@@ -34,63 +20,56 @@ static void BypassLog(NSString *format, ...) {
     va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
+
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
-    WriteFileInDocs(@"aifriend_bypass.log", line, YES);
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (!paths.firstObject) return;
+    NSString *logPath = [paths.firstObject stringByAppendingPathComponent:@"aifriend_bypass.log"];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (fh) {
+        [fh seekToEndOfFile];
+        [fh writeData:data];
+        [fh closeFile];
+    } else {
+        [line writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
 }
 
-static void DumpNetworkClassesAndChatCode(void) {
-    NSMutableString *report = [NSMutableString string];
-    [report appendString:@"=== NATIVE NETWORK / WS / RTC CLASSES ===\n"];
-
-    unsigned int count = 0;
-    Class *classes = objc_copyClassList(&count);
-    NSArray *filters = @[@"Socket", @"RTC", @"LiveKit", @"Expo", @"Fetch", @"WebSocket", @"OpenIap", @"Stream"];
-    for (unsigned int i = 0; i < count; i++) {
-        NSString *name = NSStringFromClass(classes[i]);
-        for (NSString *f in filters) {
-            if ([name rangeOfString:f options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                [report appendFormat:@"  %@\n", name];
-                break;
-            }
-        }
+static void DumpMethodsForClass(const char *clsName) {
+    Class cls = objc_getClass(clsName);
+    if (!cls) {
+        BypassLog(@"CLASS_DUMP: %s not found", clsName);
+        return;
     }
-    if (classes) free(classes);
-
-    [report appendString:@"\n=== HERMES BUNDLE CONTEXT: CHAT & VOICE ===\n"];
-    NSString *bundlePath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"main.jsbundle"];
-    NSData *data = [NSData dataWithContentsOfFile:bundlePath options:NSDataReadingMappedIfSafe error:nil];
-    if (data.length > 0) {
-        const uint8_t *bytes = (const uint8_t *)data.bytes;
-        size_t total = data.length;
-        NSArray *targets = @[@"/api/chat/messages", @"/ws/voice", @"subscriptions/status", @"subscriptions/entitlements", @"bind-user"];
-
-        size_t i = 0;
-        while (i < total) {
-            size_t start = i;
-            while (i < total && bytes[i] >= 32 && bytes[i] <= 126) i++;
-            size_t len = i - start;
-            if (len >= 64) {
-                NSString *chunk = [[NSString alloc] initWithBytes:(bytes + start) length:len encoding:NSASCIIStringEncoding];
-                if (chunk) {
-                    for (NSString *t in targets) {
-                        NSRange r = [chunk rangeOfString:t];
-                        while (r.location != NSNotFound) {
-                            NSUInteger s = r.location > 250 ? r.location - 250 : 0;
-                            NSUInteger e = MIN(chunk.length, r.location + r.length + 350);
-                            [report appendFormat:@"\n[%@]\n%@\n", t, [chunk substringWithRange:NSMakeRange(s, e - s)]];
-                            NSUInteger next = r.location + r.length;
-                            r = [chunk rangeOfString:t options:0 range:NSMakeRange(next, chunk.length - next)];
-                        }
-                    }
-                }
-            }
-            i++;
-        }
+    unsigned int mCount = 0;
+    Method *methods = class_copyMethodList(cls, &mCount);
+    NSMutableArray *names = [NSMutableArray array];
+    for (unsigned int i = 0; i < mCount; i++) {
+        [names addObject:NSStringFromSelector(method_getName(methods[i]))];
     }
-
-    WriteFileInDocs(@"aifriend_chat_code.log", report, NO);
-    BypassLog(@"Saved aifriend_chat_code.log (%lu bytes)", (unsigned long)report.length);
+    if (methods) free(methods);
+    BypassLog(@"CLASS_DUMP %s (%u): %@", clsName, mCount, [names componentsJoinedByString:@", "]);
 }
+
+#pragma mark - Перехват RCTWebSocketModule (/ws/voice)
+
+static void hook_wsConnect(id self, SEL _cmd, NSURL *URL, NSArray *protocols, NSDictionary *options, NSNumber *socketID) {
+    BypassLog(@"WS_CONNECT [id=%@] URL=%@ | protocols=%@ | options=%@", socketID, URL.absoluteString, protocols, options);
+    if (orig_wsConnect) {
+        ((void (*)(id, SEL, id, id, id, id))orig_wsConnect)(self, _cmd, URL, protocols, options, socketID);
+    }
+}
+
+static void hook_wsSend(id self, SEL _cmd, NSString *message, NSNumber *socketID) {
+    BypassLog(@"WS_SEND [id=%@] %@", socketID, message);
+    if (orig_wsSend) {
+        ((void (*)(id, SEL, id, id))orig_wsSend)(self, _cmd, message, socketID);
+    }
+}
+
+#pragma mark - Перехват HTTP & WebSocket NSURLSession
 
 static BOOL IsNoisyPollingPath(NSString *path) {
     if (!path) return NO;
@@ -108,7 +87,12 @@ static void LogOutgoingRequest(NSURLRequest *request, NSString *tag) {
     NSString *body = request.HTTPBody
         ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding]
         : @"<empty>";
-    BypassLog(@"REQ [%@] %@ %@ | Body: %@", tag, request.HTTPMethod ?: @"GET", url.absoluteString, body ?: @"<binary>");
+    BypassLog(@"REQ [%@] %@ %@ | Headers: %@ | Body: %@",
+              tag,
+              request.HTTPMethod ?: @"GET",
+              url.absoluteString,
+              request.allHTTPHeaderFields ?: @{},
+              body ?: @"<binary>");
 }
 
 static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *originalData, NSError *error) {
@@ -272,11 +256,24 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v19 Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v20 (RCTWebSocket + ExpoFetch/ExpoIap Inspector) Loaded ===");
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        DumpNetworkClassesAndChatCode();
-    });
+    DumpMethodsForClass("ExpoIap.ExpoIapModule");
+    DumpMethodsForClass("Expo.ExpoFetchModule");
+
+    Class wsCls = objc_getClass("RCTWebSocketModule");
+    if (wsCls) {
+        Method mConn = class_getInstanceMethod(wsCls, @selector(connect:protocols:options:socketID:));
+        if (mConn) {
+            orig_wsConnect = method_getImplementation(mConn);
+            method_setImplementation(mConn, (IMP)hook_wsConnect);
+        }
+        Method mSend = class_getInstanceMethod(wsCls, @selector(send:forSocketID:));
+        if (mSend) {
+            orig_wsSend = method_getImplementation(mSend);
+            method_setImplementation(mSend, (IMP)hook_wsSend);
+        }
+    }
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
