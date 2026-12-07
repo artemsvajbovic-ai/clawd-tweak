@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
-#import <Network/Network.h>
 #import <objc/runtime.h>
-#import <dlfcn.h>
+#import <mach-o/dyld.h>
 
 static void BypassLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void BypassLog(NSString *format, ...) {
@@ -33,59 +32,41 @@ static void BypassLog(NSString *format, ...) {
     }
 }
 
-#pragma mark - Дамп релевантных ObjC/Swift классов приложения
+static void SafeDumpAppClasses(void) {
+    const char *mainExecPath = _dyld_get_image_name(0);
+    if (!mainExecPath) return;
 
-static void DumpAppClasses(void) {
     unsigned int numClasses = 0;
     Class *classes = objc_copyClassList(&numClasses);
     if (!classes) return;
 
-    NSBundle *mainBundle = [NSBundle mainBundle];
     NSMutableArray<NSString *> *matched = [NSMutableArray array];
 
     for (unsigned int i = 0; i < numClasses; i++) {
         Class cls = classes[i];
-        if ([NSBundle bundleForClass:cls] != mainBundle) continue;
+        const char *imgName = class_getImageName(cls);
+        if (!imgName || strcmp(imgName, mainExecPath) != 0) continue;
 
-        NSString *name = NSStringFromClass(cls);
-        NSString *lower = name.lowercaseString;
-        if ([lower containsString:@"sub"] ||
-            [lower containsString:@"iap"] ||
-            [lower containsString:@"store"] ||
-            [lower containsString:@"purch"] ||
-            [lower containsString:@"receipt"] ||
-            [lower containsString:@"socket"] ||
-            [lower containsString:@"ws"] ||
-            [lower containsString:@"voice"] ||
-            [lower containsString:@"call"] ||
-            [lower containsString:@"chat"] ||
-            [lower containsString:@"auth"] ||
-            [lower containsString:@"profile"] ||
-            [lower containsString:@"api"]) {
-            
-            NSMutableArray<NSString *> *methodsList = [NSMutableArray array];
-            unsigned int mCount = 0;
-            Method *methods = class_copyMethodList(cls, &mCount);
-            for (unsigned int j = 0; j < mCount; j++) {
-                [methodsList addObject:NSStringFromSelector(method_getName(methods[j]))];
-            }
-            free(methods);
+        const char *rawName = class_getName(cls);
+        if (!rawName) continue;
 
-            [matched addObject:[NSString stringWithFormat:@"CLASS %@ -> [%@]", name, [methodsList componentsJoinedByString:@", "]]];
-        }
+        NSString *name = [NSString stringWithUTF8String:rawName];
+        if (!name) continue;
+
+        [matched addObject:name];
     }
     free(classes);
 
-    BypassLog(@"=== DUMPED %lu APP CLASSES ===", (unsigned long)matched.count);
-    for (NSString *entry in matched) {
-        BypassLog(@"%@", entry);
+    BypassLog(@"=== SAFE DUMP: %lu MAIN BINARY CLASSES ===", (unsigned long)matched.count);
+    for (NSString *clsName in matched) {
+        BypassLog(@"CLS -> %@", clsName);
     }
 }
 
 __attribute__((constructor))
 static void InitAIFriendProbe(void) {
-    BypassLog(@"=== AIFriend_Probe v7 Loaded ===");
+    BypassLog(@"=== AIFriend_Probe v8 Loaded ===");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        DumpAppClasses();
+        SafeDumpAppClasses();
     });
 }
