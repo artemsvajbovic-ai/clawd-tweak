@@ -1,14 +1,7 @@
 #import <Foundation/Foundation.h>
-#import <Security/Security.h>
 #import <objc/runtime.h>
-#import <sys/socket.h>
-#import <netinet/in.h>
-#import <arpa/inet.h>
-#import <netdb.h>
-#import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
-#import <mach-o/nlist.h>
 #import <string.h>
 
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers;
@@ -22,31 +15,12 @@ static IMP orig_wsTaskWithRequest = NULL;
 static IMP orig_wsTaskWithURL = NULL;
 static IMP orig_sessionWithConfig = NULL;
 
-static int (*orig_getaddrinfo)(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res) = NULL;
-static int (*orig_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen) = NULL;
-static OSStatus (*orig_SSLWrite)(SSLContextRef context, const void *data, size_t dataLength, size_t *processed) = NULL;
-static OSStatus (*orig_SSLRead)(SSLContextRef context, void *data, size_t dataLength, size_t *processed) = NULL;
-
 #pragma mark - Логирование
 
-static void BypassLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
-static void BypassLog(NSString *format, ...) {
-    static NSString *logPath = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        if (paths.firstObject) {
-            logPath = [paths.firstObject stringByAppendingPathComponent:@"aifriend_bypass.log"];
-        }
-    });
-    if (!logPath) return;
-
-    va_list args;
-    va_start(args, format);
-    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
-    va_end(args);
-
-    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
+static void WriteToLogFile(NSString *filename, NSString *line) {
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (!paths.firstObject) return;
+    NSString *logPath = [paths.firstObject stringByAppendingPathComponent:filename];
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
 
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
@@ -59,167 +33,162 @@ static void BypassLog(NSString *format, ...) {
     }
 }
 
-static NSString *SanitizePrintableBuffer(const void *buf, size_t len) {
-    if (!buf || len == 0) return @"";
-    size_t maxLen = len > 2048 ? 2048 : len;
-    const uint8_t *bytes = (const uint8_t *)buf;
-    NSMutableString *out = [NSMutableString stringWithCapacity:maxLen];
-    size_t printableCount = 0;
+static void BypassLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void BypassLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
 
-    for (size_t i = 0; i < maxLen; i++) {
-        uint8_t c = bytes[i];
-        if ((c >= 32 && c <= 126) || c == '\n' || c == '\r' || c == '\t') {
-            [out appendFormat:@"%c", c];
-            printableCount++;
-        } else if (c >= 0xC0) {
-            // Пропускаем байты UTF-8 как есть через NSString ниже
-        }
-    }
-
-    // Если больше 60% буфера — читаемый текст/JSON/HTTP, пробуем декодировать как UTF-8
-    if (printableCount * 100 / maxLen >= 60) {
-        NSString *utf8 = [[NSString alloc] initWithBytes:buf length:maxLen encoding:NSUTF8StringEncoding];
-        if (utf8.length > 0) return utf8;
-        return out;
-    }
-    return nil; // Бинарный RTP/DTLS/Protobuf фрейм — не засоряем лог аудиопотоком
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
+    WriteToLogFile(@"aifriend_bypass.log", line);
 }
 
-#pragma mark - Встроенный Mach-O Rebinding (аналог fishhook)
+#pragma mark - Дамп классов, методов и строк приложения (Runtime + Mach-O)
 
-struct rebinding_entry {
-    const char *name;
-    void *replacement;
-    void **replaced;
-};
+static BOOL MatchesKeyword(NSString *str) {
+    if (str.length == 0) return NO;
+    NSString *low = [str lowercaseString];
+    NSArray<NSString *> *keywords = @[
+        @"subscrip", @"entitle", @"store", @"purchas", @"iap", @"receipt",
+        @"premium", @"voice", @"chat", @"session", @"socket", @"livekit",
+        @"webrtc", @"profile", @"auth", @"billing", @"plan", @"tier",
+        @"active", @"access", @"token", @"member", @"manager", @"service"
+    ];
+    for (NSString *kw in keywords) {
+        if ([low containsString:kw]) return YES;
+    }
+    return NO;
+}
 
-static void perform_rebinding_with_section(struct rebinding_entry *rebindings, size_t rebindings_nel,
-                                           struct section_64 *section, intptr_t slide,
-                                           struct nlist_64 *symtab, char *strtab, uint32_t *indirect_symtab) {
-    uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
-    void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
+static void DumpAppClassesAndStrings(void) {
+    NSMutableString *dump = [NSMutableString string];
+    [dump appendFormat:@"=== AIFriend Runtime & Mach-O Dump (%@) ===\n\n", [NSDate date]];
 
-    for (uint i = 0; i < section->size / sizeof(void *); i++) {
-        uint32_t symtab_index = indirect_symbol_indices[i];
-        if (symtab_index == INDIRECT_SYMBOL_ABS || symtab_index == INDIRECT_SYMBOL_LOCAL ||
-            symtab_index == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
-            continue;
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    const char *mainExec = [[[NSBundle mainBundle] executablePath] UTF8String];
+
+    // 1. Сканируем все Objective-C и Swift классы из главного бандла приложения
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    [dump appendFormat:@"Total loaded classes: %u\n\n--- APP CLASSES & METHODS ---\n", classCount];
+
+    for (unsigned int i = 0; i < classCount; i++) {
+        Class cls = classes[i];
+        const char *imgName = class_getImageName(cls);
+        if (!imgName) continue;
+
+        NSString *imgStr = [NSString stringWithUTF8String:imgName];
+        // Берём только классы из самого приложения и его встроенных фреймворков
+        if (![imgStr hasPrefix:bundlePath]) continue;
+
+        NSString *clsName = NSStringFromClass(cls);
+        // Пропускаем стандартные системные обертки SwiftUI/UIKit если имя не содержит ключевых слов
+        BOOL classInteresting = MatchesKeyword(clsName);
+
+        NSMutableArray<NSString *> *interestingProps = [NSMutableArray array];
+        unsigned int propCount = 0;
+        objc_property_t *props = class_copyPropertyList(cls, &propCount);
+        for (unsigned int p = 0; p < propCount; p++) {
+            NSString *pName = [NSString stringWithUTF8String:property_getName(props[p])];
+            if (classInteresting || MatchesKeyword(pName)) {
+                const char *attrs = property_getAttributes(props[p]);
+                [interestingProps addObject:[NSString stringWithFormat:@"  @property %@ (%s)", pName, attrs ? attrs : ""]];
+            }
         }
-        uint32_t strtab_offset = symtab[symtab_index].n_un.n_strx;
-        char *symbol_name = strtab + strtab_offset;
-        if (strnlen(symbol_name, 2) < 2) continue;
+        if (props) free(props);
 
-        for (size_t j = 0; j < rebindings_nel; j++) {
-            if (strcmp(&symbol_name[1], rebindings[j].name) == 0) {
-                if (rebindings[j].replaced != NULL && indirect_symbol_bindings[i] != rebindings[j].replacement) {
-                    *(rebindings[j].replaced) = indirect_symbol_bindings[i];
+        NSMutableArray<NSString *> *interestingMethods = [NSMutableArray array];
+        unsigned int methCount = 0;
+        Method *methods = class_copyMethodList(cls, &methCount);
+        for (unsigned int m = 0; m < methCount; m++) {
+            NSString *mName = NSStringFromSelector(method_getName(methods[m]));
+            if (classInteresting || MatchesKeyword(mName)) {
+                const char *typeEnc = method_getTypeEncoding(methods[m]);
+                [interestingMethods addObject:[NSString stringWithFormat:@"  - %@ [%s]", mName, typeEnc ? typeEnc : ""]];
+            }
+        }
+        if (methods) free(methods);
+
+        // Также проверяем метакласс (методы класса +)
+        Class metaCls = object_getClass(cls);
+        unsigned int metaMethCount = 0;
+        Method *metaMethods = class_copyMethodList(metaCls, &metaMethCount);
+        for (unsigned int m = 0; m < metaMethCount; m++) {
+            NSString *mName = NSStringFromSelector(method_getName(metaMethods[m]));
+            if (classInteresting || MatchesKeyword(mName)) {
+                const char *typeEnc = method_getTypeEncoding(metaMethods[m]);
+                [interestingMethods addObject:[NSString stringWithFormat:@"  + %@ [%s]", mName, typeEnc ? typeEnc : ""]];
+            }
+        }
+        if (metaMethods) free(metaMethods);
+
+        if (classInteresting || interestingProps.count > 0 || interestingMethods.count > 0) {
+            [dump appendFormat:@"\n[Class] %@ (in %@)\n", clsName, [imgStr lastPathComponent]];
+            for (NSString *pr in interestingProps) [dump appendFormat:@"%@\n", pr];
+            for (NSString *me in interestingMethods) [dump appendFormat:@"%@\n", me];
+        }
+    }
+    if (classes) free(classes);
+
+    // 2. Извлекаем строки (__TEXT, __cstring) из главного бинарника (URL-пути, ключи подписки, ошибки)
+    [dump appendString:@"\n--- INTERESTING C-STRINGS IN MAIN BINARY ---\n"];
+    uint32_t imgCount = _dyld_image_count();
+    for (uint32_t idx = 0; idx < imgCount; idx++) {
+        const char *name = _dyld_get_image_name(idx);
+        if (!name || !mainExec || strcmp(name, mainExec) != 0) continue;
+
+        const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(idx);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
+
+        uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
+        for (uint32_t c = 0; c < header->ncmds; c++) {
+            const struct load_command *lc = (const struct load_command *)cur;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)cur;
+                if (strcmp(seg->segname, SEG_TEXT) == 0) {
+                    const struct section_64 *sect = (const struct section_64 *)(cur + sizeof(struct segment_command_64));
+                    for (uint32_t s = 0; s < seg->nsects; s++) {
+                        if (strcmp(sect[s].sectname, "__cstring") == 0) {
+                            const char *strStart = (const char *)(sect[s].addr + slide);
+                            const char *strEnd = strStart + sect[s].size;
+                            const char *ptr = strStart;
+                            while (ptr < strEnd) {
+                                size_t len = strnlen(ptr, strEnd - ptr);
+                                if (len >= 4 && len <= 220) {
+                                    NSString *ns = [[NSString alloc] initWithBytes:ptr length:len encoding:NSUTF8StringEncoding];
+                                    if (ns && ([ns containsString:@"/api"] ||
+                                               [ns containsString:@"ws://"] ||
+                                               [ns containsString:@"wss://"] ||
+                                               [ns containsString:@"http"] ||
+                                               [ns containsString:@"subscrip"] ||
+                                               [ns containsString:@"Подписка"] ||
+                                               [ns containsString:@"active"] ||
+                                               [ns containsString:@"entitlement"] ||
+                                               [ns containsString:@"voice"] ||
+                                               [ns containsString:@"livekit"])) {
+                                        [dump appendFormat:@"  \"%@\"\n", ns];
+                                    }
+                                }
+                                ptr += len + 1;
+                            }
+                        }
+                    }
                 }
-                indirect_symbol_bindings[i] = rebindings[j].replacement;
-                break;
             }
-        }
-    }
-}
-
-static void rebind_symbols_image(const struct mach_header *header, intptr_t slide,
-                                 struct rebinding_entry *rebindings, size_t rebindings_nel) {
-    Dl_info info;
-    if (dladdr(header, &info) == 0) return;
-
-    struct segment_command_64 *cur_seg_cmd;
-    struct segment_command_64 *linkedit_segment = NULL;
-    struct symtab_command *symtab_cmd = NULL;
-    struct dysymtab_command *dysymtab_cmd = NULL;
-
-    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
-        cur_seg_cmd = (struct segment_command_64 *)cur;
-        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
-            if (strcmp(cur_seg_cmd->segname, SEG_LINKEDIT) == 0) {
-                linkedit_segment = cur_seg_cmd;
-            }
-        } else if (cur_seg_cmd->cmd == LC_SYMTAB) {
-            symtab_cmd = (struct symtab_command *)cur_seg_cmd;
-        } else if (cur_seg_cmd->cmd == LC_DYSYMTAB) {
-            dysymtab_cmd = (struct dysymtab_command *)cur_seg_cmd;
+            cur += lc->cmdsize;
         }
     }
 
-    if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || !dysymtab_cmd->nindirectsyms) return;
-
-    uintptr_t linkedit_base = (uintptr_t)slide + linkedit_segment->vmaddr - linkedit_segment->fileoff;
-    struct nlist_64 *symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
-    char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
-    uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
-
-    cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
-        cur_seg_cmd = (struct segment_command_64 *)cur;
-        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
-            if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 &&
-                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0) {
-                continue;
-            }
-            for (uint j = 0; j < cur_seg_cmd->nsects; j++) {
-                struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64)) + j;
-                uint32_t flags = sect->flags & SECTION_TYPE;
-                if (flags == S_LAZY_SYMBOL_POINTERS || flags == S_NON_LAZY_SYMBOL_POINTERS) {
-                    perform_rebinding_with_section(rebindings, rebindings_nel, sect, slide, symtab, strtab, indirect_symtab);
-                }
-            }
-        }
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.firstObject) {
+        NSString *dumpPath = [paths.firstObject stringByAppendingPathComponent:@"aifriend_classes.log"];
+        [dump writeToFile:dumpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BypassLog(@"Runtime dump saved to aifriend_classes.log (%lu bytes)", (unsigned long)dump.length);
     }
 }
 
-#pragma mark - Перехват C-сокетов (getaddrinfo / connect / SSLWrite / SSLRead)
-
-static int hook_getaddrinfo(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res) {
-    if (hostname) {
-        BypassLog(@"DNS [getaddrinfo] %s:%s", hostname, servname ? servname : "0");
-    }
-    return orig_getaddrinfo ? orig_getaddrinfo(hostname, servname, hints, res) : EAI_FAIL;
-}
-
-static int hook_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    if (addr) {
-        char ipStr[INET6_ADDRSTRLEN] = {0};
-        uint16_t port = 0;
-        if (addr->sa_family == AF_INET) {
-            const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-            inet_ntop(AF_INET, &sin->sin_addr, ipStr, sizeof(ipStr));
-            port = ntohs(sin->sin_port);
-        } else if (addr->sa_family == AF_INET6) {
-            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
-            inet_ntop(AF_INET6, &sin6->sin6_addr, ipStr, sizeof(ipStr));
-            port = ntohs(sin6->sin6_port);
-        }
-        if (ipStr[0] != '\0') {
-            BypassLog(@"SOCK [connect fd=%d] -> %s:%u", sockfd, ipStr, port);
-        }
-    }
-    return orig_connect ? orig_connect(sockfd, addr, addrlen) : -1;
-}
-
-static OSStatus hook_SSLWrite(SSLContextRef context, const void *data, size_t dataLength, size_t *processed) {
-    NSString *text = SanitizePrintableBuffer(data, dataLength);
-    if (text.length > 0) {
-        BypassLog(@"TLS_OUT [%zu bytes] -> %@", dataLength, text);
-    }
-    return orig_SSLWrite ? orig_SSLWrite(context, data, dataLength, processed) : errSSLClosedAbort;
-}
-
-static OSStatus hook_SSLRead(SSLContextRef context, void *data, size_t dataLength, size_t *processed) {
-    OSStatus status = orig_SSLRead ? orig_SSLRead(context, data, dataLength, processed) : errSSLClosedAbort;
-    if (processed && *processed > 0) {
-        NSString *text = SanitizePrintableBuffer(data, *processed);
-        if (text.length > 0) {
-            BypassLog(@"TLS_IN [%zu bytes] -> %@", *processed, text);
-        }
-    }
-    return status;
-}
-
-#pragma mark - Перехват NSURLSession (HTTP & WebSocket)
+#pragma mark - Перехват HTTP & WebSocket NSURLSession
 
 static void LogOutgoingRequest(NSURLRequest *request, NSString *tag) {
     NSURL *url = request.URL;
@@ -258,7 +227,7 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
 
     if (statusCode >= 400 && statusCode <= 599) {
         BypassLog(@"ERR_RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
-    } else {
+    } else if (![path isEqualToString:@"/api/profile"]) {
         BypassLog(@"RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
     }
 
@@ -352,7 +321,6 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
     if (modified) {
         NSData *patchedData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
         if (patchedData) {
-            BypassLog(@"PATCHED [%@] -> %@", urlStr, [[NSString alloc] initWithData:patchedData encoding:NSUTF8StringEncoding]);
             return patchedData;
         }
     }
@@ -462,31 +430,6 @@ static NSURLSession *hook_sessionWithConfig(id self, SEL _cmd, NSURLSessionConfi
 
 #pragma mark - Инициализация
 
-static void InstallSocketHooks(void) {
-    orig_getaddrinfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
-    orig_connect = dlsym(RTLD_DEFAULT, "connect");
-    orig_SSLWrite = dlsym(RTLD_DEFAULT, "SSLWrite");
-    orig_SSLRead = dlsym(RTLD_DEFAULT, "SSLRead");
-
-    struct rebinding_entry rebindings[] = {
-        { "getaddrinfo", (void *)hook_getaddrinfo, (void **)&orig_getaddrinfo },
-        { "connect",     (void *)hook_connect,     (void **)&orig_connect },
-        { "SSLWrite",    (void *)hook_SSLWrite,    (void **)&orig_SSLWrite },
-        { "SSLRead",     (void *)hook_SSLRead,     (void **)&orig_SSLRead }
-    };
-
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *imgName = _dyld_get_image_name(i);
-        // Не ребиндим системные библиотеки /usr/lib и /System/Library, чтобы избежать рекурсии
-        if (imgName && strncmp(imgName, "/usr/lib/", 9) != 0 && strncmp(imgName, "/System/Library/", 16) != 0) {
-            const struct mach_header *header = _dyld_get_image_header(i);
-            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-            rebind_symbols_image(header, slide, rebindings, 4);
-        }
-    }
-}
-
 __attribute__((constructor))
 static void InitAIFriendBypass(void) {
     gTaskBuffers = [NSMutableDictionary new];
@@ -494,9 +437,11 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v12 (C-Sockets + TLS + NSURLSession) Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v13 (Runtime & Mach-O Scanner) Loaded ===");
 
-    InstallSocketHooks();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        DumpAppClassesAndStrings();
+    });
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
