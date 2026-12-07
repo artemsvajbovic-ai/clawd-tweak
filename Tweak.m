@@ -4,7 +4,8 @@
 // Поставь YES, если захочешь проверить выдачу pending_grant на новом user_id
 static const BOOL kResetUserIDOnLaunch = NO;
 
-static NSString *gSavedUserID = nil;
+static NSString *gSavedRCUserID = nil;
+static NSString *gSavedBackendUserID = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers = nil;
@@ -13,6 +14,8 @@ static NSLock *gLock = nil;
 static BOOL gCreditsAdded = NO;
 
 static id (*orig_dataTaskWithRequest)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
+static id (*orig_dataTaskWithRequestNoBlock)(id, SEL, NSURLRequest *);
+static id (*orig_uploadTaskWithRequestFromData)(id, SEL, NSURLRequest *, NSData *);
 static id (*orig_sessionWithConfig)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *);
 static id (*orig_wsTaskWithURL)(id, SEL, NSURL *);
 static id (*orig_wsTaskWithRequest)(id, SEL, NSURLRequest *);
@@ -66,11 +69,12 @@ static NSString *SafeUTF8String(NSData *data, NSUInteger maxLen) {
     return str;
 }
 
-static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse *response, NSData *rawData, NSData *patchedData, NSError *error) {
+static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSData *explicitReqBody, NSURLResponse *response, NSData *rawData, NSData *patchedData, NSError *error) {
     NSString *urlStr = request.URL.absoluteString ?: response.URL.absoluteString ?: @"<no-url>";
     NSString *method = request.HTTPMethod ?: @"GET";
     NSDictionary *headers = request.allHTTPHeaderFields ?: @{};
-    NSString *reqBody = SafeUTF8String(request.HTTPBody, 4096);
+    NSData *bodyData = explicitReqBody ?: request.HTTPBody;
+    NSString *reqBody = SafeUTF8String(bodyData, 4096);
 
     NSInteger status = 0;
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
@@ -83,7 +87,7 @@ static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse 
     NSMutableString *dump = [NSMutableString string];
     [dump appendFormat:@"\n--- [%@] %@ %@ (HTTP %ld) ---\n", tag, method, urlStr, (long)status];
     [dump appendFormat:@"REQ HEADERS: %@\n", headers];
-    if (request.HTTPBody.length > 0) {
+    if (bodyData.length > 0) {
         [dump appendFormat:@"REQ BODY: %@\n", reqBody];
     }
     if (error) {
@@ -98,7 +102,47 @@ static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse 
     RebaseLog(@"%@", dump);
 }
 
-// MARK: - Очистка кэша
+// MARK: - Управление ID и кэшем
+
+static BOOL IsValidBackendUUID(NSString *uid) {
+    if (![uid isKindOfClass:[NSString class]] || uid.length < 32) return NO;
+    if ([uid hasPrefix:@"$RCAnonymousID:"]) return NO;
+    return YES;
+}
+
+static void PersistBackendUserID(NSString *uid) {
+    if (!IsValidBackendUUID(uid)) return;
+
+    [gLock lock];
+    BOOL changed = ![gSavedBackendUserID isEqualToString:uid];
+    if (changed) {
+        gSavedBackendUserID = [uid copy];
+    }
+    [gLock unlock];
+
+    if (changed) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:uid forKey:@"clawd_backend_user_id"];
+        [defaults synchronize];
+        RebaseLog(@"Зафиксирован валидный Backend UUID: %@", uid);
+    }
+}
+
+static NSString *CurrentBackendUserID(void) {
+    [gLock lock];
+    NSString *uid = gSavedBackendUserID;
+    [gLock unlock];
+
+    if (!IsValidBackendUUID(uid)) {
+        uid = [[NSUserDefaults standardUserDefaults] stringForKey:@"clawd_backend_user_id"];
+        if (IsValidBackendUUID(uid)) {
+            [gLock lock];
+            gSavedBackendUserID = [uid copy];
+            [gLock unlock];
+        }
+    }
+    return IsValidBackendUUID(uid) ? uid : nil;
+}
 
 static void ClearRevenueCatCache(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -111,7 +155,8 @@ static void ClearRevenueCatCache(void) {
     }
     if (kResetUserIDOnLaunch) {
         [defaults removeObjectForKey:@"clawd_user_id"];
-        RebaseLog(@"Сброшен clawd_user_id из NSUserDefaults");
+        [defaults removeObjectForKey:@"clawd_backend_user_id"];
+        RebaseLog(@"Сброшены clawd_user_id и clawd_backend_user_id из NSUserDefaults");
     }
     [defaults synchronize];
 }
@@ -172,21 +217,16 @@ static NSString *ExtractUserIDFromRCURL(NSString *urlStr) {
 // MARK: - Серверный запрос начисления кредитов
 
 static void TriggerServerCreditsAddIfReady(void) {
+    NSString *uid = CurrentBackendUserID();
+    if (uid.length == 0) {
+        return;
+    }
+
     [gLock lock];
     if (gCreditsAdded) {
         [gLock unlock];
         return;
     }
-
-    NSString *uid = gSavedUserID;
-    if (uid.length == 0) {
-        uid = [[NSUserDefaults standardUserDefaults] stringForKey:@"clawd_user_id"];
-    }
-    if (uid.length == 0) {
-        [gLock unlock];
-        return;
-    }
-
     gCreditsAdded = YES;
     [gLock unlock];
 
@@ -195,6 +235,7 @@ static void TriggerServerCreditsAddIfReady(void) {
     [req setHTTPMethod:@"POST"];
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [req setValue:uid forHTTPHeaderField:@"X-User-Id"];
 
     NSDictionary *payload = @{
         @"user_id": uid,
@@ -210,9 +251,40 @@ static void TriggerServerCreditsAddIfReady(void) {
             code = [(NSHTTPURLResponse *)response statusCode];
         }
         NSString *respStr = SafeUTF8String(data, 4096);
-        RebaseLog(@"CREDITS ADDED -> HTTP %ld: %@", (long)code, respStr);
+        RebaseLog(@"CREDITS ADDED (uid=%@) -> HTTP %ld: %@", uid, (long)code, respStr);
+        if (code != 200) {
+            [gLock lock];
+            gCreditsAdded = NO;
+            [gLock unlock];
+        }
     }];
     [task resume];
+}
+
+// MARK: - Нормализация исходящего запроса
+
+static NSURLRequest *NormalizeOutgoingRequest(NSURLRequest *request) {
+    if (!request) return nil;
+
+    NSString *headerUID = [request valueForHTTPHeaderField:@"X-User-Id"];
+    if (IsValidBackendUUID(headerUID)) {
+        PersistBackendUserID(headerUID);
+    }
+
+    NSString *urlStr = request.URL.absoluteString;
+    if (![urlStr containsString:@"deepclawdeai.rad-wi.com"]) {
+        return request;
+    }
+
+    NSString *knownBackendUID = CurrentBackendUserID();
+    if (knownBackendUID.length > 0 && [headerUID hasPrefix:@"$RCAnonymousID:"]) {
+        NSMutableURLRequest *mutableReq = [request mutableCopy];
+        [mutableReq setValue:knownBackendUID forHTTPHeaderField:@"X-User-Id"];
+        RebaseLog(@"Подменён X-User-Id для %@: %@ -> %@", request.URL.path, headerUID, knownBackendUID);
+        return [mutableReq copy];
+    }
+
+    return request;
 }
 
 // MARK: - Подмена JSON подписки
@@ -266,18 +338,26 @@ static NSData *PatchSubscriptionJSON(NSData *rawData, NSString *urlStr) {
 
     NSMutableDictionary *dict = (NSMutableDictionary *)jsonObj;
 
-    NSString *extracted = ExtractUserIDFromRCURL(urlStr);
-    if (!extracted && [dict[@"user_id"] isKindOfClass:[NSString class]]) {
-        extracted = dict[@"user_id"];
-    }
-    if (extracted.length > 0) {
-        gSavedUserID = extracted;
-        [[NSUserDefaults standardUserDefaults] setObject:extracted forKey:@"clawd_user_id"];
+    NSString *rcExtracted = ExtractUserIDFromRCURL(urlStr);
+    if (rcExtracted.length > 0) {
+        gSavedRCUserID = rcExtracted;
+        [[NSUserDefaults standardUserDefaults] setObject:rcExtracted forKey:@"clawd_user_id"];
         [[NSUserDefaults standardUserDefaults] synchronize];
+        if (IsValidBackendUUID(rcExtracted)) {
+            PersistBackendUserID(rcExtracted);
+        }
+    }
+
+    NSString *jsonUID = dict[@"user_id"];
+    if (!IsValidBackendUUID(jsonUID) && [dict[@"id"] isKindOfClass:[NSString class]]) {
+        jsonUID = dict[@"id"];
+    }
+    if (IsValidBackendUUID(jsonUID)) {
+        PersistBackendUserID(jsonUID);
     }
 
     if (IsRevenueCatCustomerInfoURL(urlStr)) {
-        NSDictionary *fake = BuildFakeSubscriberDict(gSavedUserID);
+        NSDictionary *fake = BuildFakeSubscriberDict(gSavedRCUserID);
         TriggerServerCreditsAddIfReady();
         return [NSJSONSerialization dataWithJSONObject:fake options:0 error:nil];
     }
@@ -289,7 +369,9 @@ static NSData *PatchSubscriptionJSON(NSData *rawData, NSString *urlStr) {
         dict[@"is_unlimited_messages"] = @YES;
         dict[@"image_credits_granted"] = @YES;
         dict[@"expires_date"] = @"2099-12-31T23:59:59Z";
-        dict[@"id"] = @"e15c9244-e374-4a66-a50e-e1ec9bdebf57";
+        if (!IsValidBackendUUID(dict[@"id"])) {
+            dict[@"id"] = @"e15c9244-e374-4a66-a50e-e1ec9bdebf57";
+        }
         dict[@"name"] = @"YearProAccess";
         dict[@"price"] = @"0.00";
 
@@ -309,14 +391,15 @@ static NSData *PatchHTTPResponseIfNeeded(NSData *data, NSURLResponse *response, 
 // MARK: - Хуки NSURLSession (HTTP Block + Delegate)
 
 static id hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
-    NSString *urlStr = request.URL.absoluteString;
+    NSURLRequest *normReq = NormalizeOutgoingRequest(request);
+    NSString *urlStr = normReq.URL.absoluteString;
     if (ShouldSkipURL(urlStr) || !completionHandler) {
-        return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
+        return orig_dataTaskWithRequest(self, _cmd, normReq, completionHandler);
     }
 
     void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSData *patched = PatchHTTPResponseIfNeeded(data, response, request);
-        LogHTTPExchange(@"HTTP-BLOCK", request, response, data, patched, error);
+        NSData *patched = PatchHTTPResponseIfNeeded(data, response, normReq);
+        LogHTTPExchange(@"HTTP-BLOCK", normReq, nil, response, data, patched, error);
 
         NSURLResponse *finalResp = response;
         if ([response isKindOfClass:[NSHTTPURLResponse class]] && IsRevenueCatCustomerInfoURL(urlStr)) {
@@ -331,7 +414,21 @@ static id hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, voi
         completionHandler(patched, finalResp, error);
     };
 
-    return orig_dataTaskWithRequest(self, _cmd, request, wrappedHandler);
+    return orig_dataTaskWithRequest(self, _cmd, normReq, wrappedHandler);
+}
+
+static id hook_dataTaskWithRequestNoBlock(id self, SEL _cmd, NSURLRequest *request) {
+    NSURLRequest *normReq = NormalizeOutgoingRequest(request);
+    return orig_dataTaskWithRequestNoBlock(self, _cmd, normReq);
+}
+
+static id hook_uploadTaskWithRequestFromData(id self, SEL _cmd, NSURLRequest *request, NSData *bodyData) {
+    NSURLRequest *normReq = NormalizeOutgoingRequest(request);
+    NSString *urlStr = normReq.URL.absoluteString;
+    if (!ShouldSkipURL(urlStr) && bodyData.length > 0) {
+        RebaseLog(@"[UPLOAD-REQ-BODY] %@ %@ -> %@", normReq.HTTPMethod ?: @"POST", urlStr, SafeUTF8String(bodyData, 4096));
+    }
+    return orig_uploadTaskWithRequestFromData(self, _cmd, normReq, bodyData);
 }
 
 static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
@@ -376,7 +473,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
 
     if (!ShouldSkipURL(urlStr)) {
         NSData *patched = PatchHTTPResponseIfNeeded(rawData, task.response, req);
-        LogHTTPExchange(@"HTTP-DELEGATE", req, task.response, rawData, patched, error);
+        LogHTTPExchange(@"HTTP-DELEGATE", req, nil, task.response, rawData, patched, error);
 
         NSString *lower = [urlStr lowercaseString];
         BOOL wasBufferedOnly = (IsRevenueCatCustomerInfoURL(urlStr) ||
@@ -482,7 +579,7 @@ static void InitClawdAIPass(void) {
     gTaskBuffers = [NSMutableDictionary dictionary];
     gSwizzledDelegateClasses = [NSMutableSet set];
 
-    RebaseLog(@"=== ClawdAI_Bypass v11 (HTTP + WS Diagnostic) загружен ===");
+    RebaseLog(@"=== ClawdAI_Bypass v12 (UUID Sync + HTTP/WS Diagnostic) загружен ===");
     ClearRevenueCatCache();
 
     Class sessionCls = objc_getClass("NSURLSession");
@@ -491,6 +588,18 @@ static void InitClawdAIPass(void) {
     if (mDataTask) {
         orig_dataTaskWithRequest = (void *)method_getImplementation(mDataTask);
         method_setImplementation(mDataTask, (IMP)hook_dataTaskWithRequest);
+    }
+
+    Method mDataTaskNoBlock = class_getInstanceMethod(sessionCls, @selector(dataTaskWithRequest:));
+    if (mDataTaskNoBlock) {
+        orig_dataTaskWithRequestNoBlock = (void *)method_getImplementation(mDataTaskNoBlock);
+        method_setImplementation(mDataTaskNoBlock, (IMP)hook_dataTaskWithRequestNoBlock);
+    }
+
+    Method mUploadTask = class_getInstanceMethod(sessionCls, @selector(uploadTaskWithRequest:fromData:));
+    if (mUploadTask) {
+        orig_uploadTaskWithRequestFromData = (void *)method_getImplementation(mUploadTask);
+        method_setImplementation(mUploadTask, (IMP)hook_uploadTaskWithRequestFromData);
     }
 
     Method mSessionCfg = class_getClassMethod(sessionCls, @selector(sessionWithConfiguration:delegate:delegateQueue:));
