@@ -1,7 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#import <mach-o/dyld.h>
-#import <mach-o/loader.h>
 #import <string.h>
 
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers;
@@ -14,6 +12,15 @@ static IMP orig_dataTaskWithRequest_delegate = NULL;
 static IMP orig_wsTaskWithRequest = NULL;
 static IMP orig_wsTaskWithURL = NULL;
 static IMP orig_sessionWithConfig = NULL;
+
+// Оригинальные IMP для OpenIapModule
+static IMP orig_iap_fetchProducts = NULL;
+static IMP orig_iap_hasActiveSubs = NULL;
+static IMP orig_iap_getActiveSubs = NULL;
+static IMP orig_iap_getAvailPurchases = NULL;
+static IMP orig_iap_getAvailPurchasesOpts = NULL;
+static IMP orig_iap_subStatusSku = NULL;
+static IMP orig_iap_entitlementSku = NULL;
 
 #pragma mark - Логирование
 
@@ -44,148 +51,222 @@ static void BypassLog(NSString *format, ...) {
     WriteToLogFile(@"aifriend_bypass.log", line);
 }
 
-#pragma mark - Дамп классов, методов и строк приложения (Runtime + Mach-O)
+#pragma mark - Извлечение строк из Hermes JS Bundle
 
-static BOOL MatchesKeyword(NSString *str) {
-    if (str.length == 0) return NO;
-    NSString *low = [str lowercaseString];
-    NSArray<NSString *> *keywords = @[
-        @"subscrip", @"entitle", @"store", @"purchas", @"iap", @"receipt",
-        @"premium", @"voice", @"chat", @"session", @"socket", @"livekit",
-        @"webrtc", @"profile", @"auth", @"billing", @"plan", @"tier",
-        @"active", @"access", @"token", @"member", @"manager", @"service"
-    ];
-    for (NSString *kw in keywords) {
-        if ([low containsString:kw]) return YES;
+static NSArray<NSString *> *ExtractPrintableStringsFromRange(const uint8_t *bytes, size_t start, size_t end, size_t minLen, size_t maxLen) {
+    NSMutableArray<NSString *> *results = [NSMutableArray array];
+    size_t i = start;
+    while (i < end) {
+        // Ищем непрерывные последовательности печатных ASCII / UTF-8 байтов
+        size_t seqStart = i;
+        while (i < end) {
+            uint8_t c = bytes[i];
+            if ((c >= 32 && c <= 126) || c >= 0xC2) {
+                i++;
+            } else {
+                break;
+            }
+        }
+        size_t len = i - seqStart;
+        if (len >= minLen && len <= maxLen) {
+            NSString *s = [[NSString alloc] initWithBytes:(bytes + seqStart) length:len encoding:NSUTF8StringEncoding];
+            if (s.length >= minLen) {
+                [results addObject:s];
+            }
+        }
+        i++;
     }
-    return NO;
+    return results;
 }
 
-static void DumpAppClassesAndStrings(void) {
-    NSMutableString *dump = [NSMutableString string];
-    [dump appendFormat:@"=== AIFriend Runtime & Mach-O Dump (%@) ===\n\n", [NSDate date]];
-
+static void DumpHermesBundleStrings(void) {
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-    const char *mainExec = [[[NSBundle mainBundle] executablePath] UTF8String];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:bundlePath];
 
-    // 1. Сканируем все Objective-C и Swift классы из главного бандла приложения
-    unsigned int classCount = 0;
-    Class *classes = objc_copyClassList(&classCount);
-    [dump appendFormat:@"Total loaded classes: %u\n\n--- APP CLASSES & METHODS ---\n", classCount];
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"=== AIFriend Hermes JS Bundle Strings (%@) ===\n\n", [NSDate date]];
 
-    for (unsigned int i = 0; i < classCount; i++) {
-        Class cls = classes[i];
-        const char *imgName = class_getImageName(cls);
-        if (!imgName) continue;
-
-        NSString *imgStr = [NSString stringWithUTF8String:imgName];
-        // Берём только классы из самого приложения и его встроенных фреймворков
-        if (![imgStr hasPrefix:bundlePath]) continue;
-
-        NSString *clsName = NSStringFromClass(cls);
-        // Пропускаем стандартные системные обертки SwiftUI/UIKit если имя не содержит ключевых слов
-        BOOL classInteresting = MatchesKeyword(clsName);
-
-        NSMutableArray<NSString *> *interestingProps = [NSMutableArray array];
-        unsigned int propCount = 0;
-        objc_property_t *props = class_copyPropertyList(cls, &propCount);
-        for (unsigned int p = 0; p < propCount; p++) {
-            NSString *pName = [NSString stringWithUTF8String:property_getName(props[p])];
-            if (classInteresting || MatchesKeyword(pName)) {
-                const char *attrs = property_getAttributes(props[p]);
-                [interestingProps addObject:[NSString stringWithFormat:@"  @property %@ (%s)", pName, attrs ? attrs : ""]];
-            }
+    NSString *relPath = nil;
+    while ((relPath = [enumerator nextObject])) {
+        if (![relPath.lowercaseString hasSuffix:@".jsbundle"] &&
+            ![relPath.lowercaseString hasSuffix:@".bundle"] &&
+            ![relPath.lowercaseString hasSuffix:@".hbc"]) {
+            continue;
         }
-        if (props) free(props);
 
-        NSMutableArray<NSString *> *interestingMethods = [NSMutableArray array];
-        unsigned int methCount = 0;
-        Method *methods = class_copyMethodList(cls, &methCount);
-        for (unsigned int m = 0; m < methCount; m++) {
-            NSString *mName = NSStringFromSelector(method_getName(methods[m]));
-            if (classInteresting || MatchesKeyword(mName)) {
-                const char *typeEnc = method_getTypeEncoding(methods[m]);
-                [interestingMethods addObject:[NSString stringWithFormat:@"  - %@ [%s]", mName, typeEnc ? typeEnc : ""]];
+        NSString *fullPath = [bundlePath stringByAppendingPathComponent:relPath];
+        NSData *bundleData = [NSData dataWithContentsOfFile:fullPath options:NSDataReadingMappedIfSafe error:nil];
+        if (!bundleData || bundleData.length == 0) continue;
+
+        [out appendFormat:@"Found bundle: %@ (%lu bytes)\n\n", relPath, (unsigned long)bundleData.length];
+
+        const uint8_t *bytes = (const uint8_t *)bundleData.bytes;
+        size_t totalLen = bundleData.length;
+
+        // 1. Ищем вхождение UTF-8 строки "Подписка не активна" и выгружаем ±32 КБ соседних строк из таблицы строк Hermes
+        NSData *needleSub = [@"Подписка не активна" dataUsingEncoding:NSUTF8StringEncoding];
+        NSRange foundRange = [bundleData rangeOfData:needleSub options:0 range:NSMakeRange(0, totalLen)];
+        if (foundRange.location != NSNotFound) {
+            size_t center = foundRange.location;
+            size_t winStart = center > 32768 ? center - 32768 : 0;
+            size_t winEnd = (center + 32768 < totalLen) ? (center + 32768) : totalLen;
+            [out appendFormat:@"--- CONTEXT AROUND 'Подписка не активна' (offset %zu) ---\n", center];
+            NSArray<NSString *> *ctxStrings = ExtractPrintableStringsFromRange(bytes, winStart, winEnd, 3, 240);
+            for (NSString *s in ctxStrings) {
+                [out appendFormat:@"  %@\n", s];
             }
+            [out appendString:@"\n"];
+        } else {
+            [out appendString:@"Note: UTF-8 'Подписка не активна' not found directly (may be UTF-16LE in Hermes).\n\n"];
         }
-        if (methods) free(methods);
 
-        // Также проверяем метакласс (методы класса +)
-        Class metaCls = object_getClass(cls);
-        unsigned int metaMethCount = 0;
-        Method *metaMethods = class_copyMethodList(metaCls, &metaMethCount);
-        for (unsigned int m = 0; m < metaMethCount; m++) {
-            NSString *mName = NSStringFromSelector(method_getName(metaMethods[m]));
-            if (classInteresting || MatchesKeyword(mName)) {
-                const char *typeEnc = method_getTypeEncoding(metaMethods[m]);
-                [interestingMethods addObject:[NSString stringWithFormat:@"  + %@ [%s]", mName, typeEnc ? typeEnc : ""]];
+        // 2. Проходим по всему бандлу и собираем уникальные API-эндпоинты, WS-ссылки, SKU и ключи подписки
+        [out appendString:@"--- ALL API / WS / SUBSCRIPTION / VOICE / IAP STRINGS IN BUNDLE ---\n"];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        NSArray<NSString *> *allStrings = ExtractPrintableStringsFromRange(bytes, 0, totalLen, 4, 240);
+        for (NSString *s in allStrings) {
+            if ([seen containsObject:s]) continue;
+            NSString *low = s.lowercaseString;
+            if ([low containsString:@"/api/"] ||
+                [low containsString:@"ws://"] ||
+                [low containsString:@"wss://"] ||
+                [low containsString:@"ai-friend"] ||
+                [low containsString:@"livekit"] ||
+                [low containsString:@"webrtc"] ||
+                [low containsString:@"subscrip"] ||
+                [low containsString:@"hasactive"] ||
+                [low containsString:@"has_active"] ||
+                [low containsString:@"is_pro"] ||
+                [low containsString:@"ispro"] ||
+                [low containsString:@"entitlement"] ||
+                [low containsString:@"openiap"] ||
+                [low containsString:@"expo-iap"] ||
+                [low containsString:@"voice_"] ||
+                [low containsString:@"can_use"] ||
+                [low containsString:@"подписк"]) {
+                [seen addObject:s];
+                [out appendFormat:@"  \"%@\"\n", s];
             }
-        }
-        if (metaMethods) free(metaMethods);
-
-        if (classInteresting || interestingProps.count > 0 || interestingMethods.count > 0) {
-            [dump appendFormat:@"\n[Class] %@ (in %@)\n", clsName, [imgStr lastPathComponent]];
-            for (NSString *pr in interestingProps) [dump appendFormat:@"%@\n", pr];
-            for (NSString *me in interestingMethods) [dump appendFormat:@"%@\n", me];
-        }
-    }
-    if (classes) free(classes);
-
-    // 2. Извлекаем строки (__TEXT, __cstring) из главного бинарника (URL-пути, ключи подписки, ошибки)
-    [dump appendString:@"\n--- INTERESTING C-STRINGS IN MAIN BINARY ---\n"];
-    uint32_t imgCount = _dyld_image_count();
-    for (uint32_t idx = 0; idx < imgCount; idx++) {
-        const char *name = _dyld_get_image_name(idx);
-        if (!name || !mainExec || strcmp(name, mainExec) != 0) continue;
-
-        const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(idx);
-        intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
-
-        uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
-        for (uint32_t c = 0; c < header->ncmds; c++) {
-            const struct load_command *lc = (const struct load_command *)cur;
-            if (lc->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *seg = (const struct segment_command_64 *)cur;
-                if (strcmp(seg->segname, SEG_TEXT) == 0) {
-                    const struct section_64 *sect = (const struct section_64 *)(cur + sizeof(struct segment_command_64));
-                    for (uint32_t s = 0; s < seg->nsects; s++) {
-                        if (strcmp(sect[s].sectname, "__cstring") == 0) {
-                            const char *strStart = (const char *)(sect[s].addr + slide);
-                            const char *strEnd = strStart + sect[s].size;
-                            const char *ptr = strStart;
-                            while (ptr < strEnd) {
-                                size_t len = strnlen(ptr, strEnd - ptr);
-                                if (len >= 4 && len <= 220) {
-                                    NSString *ns = [[NSString alloc] initWithBytes:ptr length:len encoding:NSUTF8StringEncoding];
-                                    if (ns && ([ns containsString:@"/api"] ||
-                                               [ns containsString:@"ws://"] ||
-                                               [ns containsString:@"wss://"] ||
-                                               [ns containsString:@"http"] ||
-                                               [ns containsString:@"subscrip"] ||
-                                               [ns containsString:@"Подписка"] ||
-                                               [ns containsString:@"active"] ||
-                                               [ns containsString:@"entitlement"] ||
-                                               [ns containsString:@"voice"] ||
-                                               [ns containsString:@"livekit"])) {
-                                        [dump appendFormat:@"  \"%@\"\n", ns];
-                                    }
-                                }
-                                ptr += len + 1;
-                            }
-                        }
-                    }
-                }
-            }
-            cur += lc->cmdsize;
         }
     }
 
     NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     if (paths.firstObject) {
-        NSString *dumpPath = [paths.firstObject stringByAppendingPathComponent:@"aifriend_classes.log"];
-        [dump writeToFile:dumpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        BypassLog(@"Runtime dump saved to aifriend_classes.log (%lu bytes)", (unsigned long)dump.length);
+        NSString *outPath = [paths.firstObject stringByAppendingPathComponent:@"aifriend_js_strings.log"];
+        [out writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BypassLog(@"JS Bundle strings saved to aifriend_js_strings.log (%lu bytes)", (unsigned long)out.length);
     }
+}
+
+#pragma mark - Перехват OpenIapModule (StoreKit / ExpoIAP)
+
+static void hook_iap_fetchProducts(id self, SEL _cmd, id skus, id type, void (^completion)(id, id)) {
+    BypassLog(@"IAP [fetchProducts] skus=%@ type=%@", skus, type);
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [fetchProducts RESP] result=%@ error=%@", result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_fetchProducts) {
+        ((void (*)(id, SEL, id, id, id))orig_iap_fetchProducts)(self, _cmd, skus, type, wrapped);
+    }
+}
+
+static void hook_iap_hasActiveSubs(id self, SEL _cmd, void (^completion)(id, id)) {
+    BypassLog(@"IAP [hasActiveSubscriptions] called!");
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [hasActiveSubscriptions ORIG] result=%@ error=%@", result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_hasActiveSubs) {
+        ((void (*)(id, SEL, id))orig_iap_hasActiveSubs)(self, _cmd, wrapped);
+    }
+}
+
+static void hook_iap_getActiveSubs(id self, SEL _cmd, void (^completion)(id, id)) {
+    BypassLog(@"IAP [getActiveSubscriptions] called!");
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [getActiveSubscriptions ORIG] result=%@ error=%@", result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_getActiveSubs) {
+        ((void (*)(id, SEL, id))orig_iap_getActiveSubs)(self, _cmd, wrapped);
+    }
+}
+
+static void hook_iap_getAvailPurchases(id self, SEL _cmd, void (^completion)(id, id)) {
+    BypassLog(@"IAP [getAvailablePurchases] called!");
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [getAvailablePurchases ORIG] result=%@ error=%@", result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_getAvailPurchases) {
+        ((void (*)(id, SEL, id))orig_iap_getAvailPurchases)(self, _cmd, wrapped);
+    }
+}
+
+static void hook_iap_getAvailPurchasesOpts(id self, SEL _cmd, id options, void (^completion)(id, id)) {
+    BypassLog(@"IAP [getAvailablePurchasesWithOptions] opts=%@", options);
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [getAvailablePurchasesWithOptions ORIG] result=%@ error=%@", result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_getAvailPurchasesOpts) {
+        ((void (*)(id, SEL, id, id))orig_iap_getAvailPurchasesOpts)(self, _cmd, options, wrapped);
+    }
+}
+
+static void hook_iap_subStatusSku(id self, SEL _cmd, id sku, void (^completion)(id, id)) {
+    BypassLog(@"IAP [subscriptionStatusIOSWithSku] sku=%@", sku);
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [subscriptionStatusIOSWithSku ORIG] sku=%@ result=%@ error=%@", sku, result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_subStatusSku) {
+        ((void (*)(id, SEL, id, id))orig_iap_subStatusSku)(self, _cmd, sku, wrapped);
+    }
+}
+
+static void hook_iap_entitlementSku(id self, SEL _cmd, id sku, void (^completion)(id, id)) {
+    BypassLog(@"IAP [currentEntitlementIOSWithSku] sku=%@", sku);
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [currentEntitlementIOSWithSku ORIG] sku=%@ result=%@ error=%@", sku, result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_entitlementSku) {
+        ((void (*)(id, SEL, id, id))orig_iap_entitlementSku)(self, _cmd, sku, wrapped);
+    }
+}
+
+static void InstallOpenIapHooks(void) {
+    Class iapCls = objc_getClass("OpenIapModule");
+    if (!iapCls) {
+        BypassLog(@"IAP: OpenIapModule class not found");
+        return;
+    }
+
+    Method m1 = class_getInstanceMethod(iapCls, @selector(fetchProductsWithSkus:type:completion:));
+    if (m1) { orig_iap_fetchProducts = method_getImplementation(m1); method_setImplementation(m1, (IMP)hook_iap_fetchProducts); }
+
+    Method m2 = class_getInstanceMethod(iapCls, @selector(hasActiveSubscriptionsWithCompletion:));
+    if (m2) { orig_iap_hasActiveSubs = method_getImplementation(m2); method_setImplementation(m2, (IMP)hook_iap_hasActiveSubs); }
+
+    Method m3 = class_getInstanceMethod(iapCls, @selector(getActiveSubscriptionsWithCompletion:));
+    if (m3) { orig_iap_getActiveSubs = method_getImplementation(m3); method_setImplementation(m3, (IMP)hook_iap_getActiveSubs); }
+
+    Method m4 = class_getInstanceMethod(iapCls, @selector(getAvailablePurchasesWithCompletion:));
+    if (m4) { orig_iap_getAvailPurchases = method_getImplementation(m4); method_setImplementation(m4, (IMP)hook_iap_getAvailPurchases); }
+
+    Method m5 = class_getInstanceMethod(iapCls, @selector(getAvailablePurchasesWithOptions:completion:));
+    if (m5) { orig_iap_getAvailPurchasesOpts = method_getImplementation(m5); method_setImplementation(m5, (IMP)hook_iap_getAvailPurchasesOpts); }
+
+    Method m6 = class_getInstanceMethod(iapCls, @selector(subscriptionStatusIOSWithSku:completion:));
+    if (m6) { orig_iap_subStatusSku = method_getImplementation(m6); method_setImplementation(m6, (IMP)hook_iap_subStatusSku); }
+
+    Method m7 = class_getInstanceMethod(iapCls, @selector(currentEntitlementIOSWithSku:completion:));
+    if (m7) { orig_iap_entitlementSku = method_getImplementation(m7); method_setImplementation(m7, (IMP)hook_iap_entitlementSku); }
+
+    BypassLog(@"IAP: OpenIapModule hooks installed");
 }
 
 #pragma mark - Перехват HTTP & WebSocket NSURLSession
@@ -320,9 +401,7 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
 
     if (modified) {
         NSData *patchedData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-        if (patchedData) {
-            return patchedData;
-        }
+        if (patchedData) return patchedData;
     }
 
     return originalData;
@@ -437,10 +516,12 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v13 (Runtime & Mach-O Scanner) Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v14 (OpenIAP Hook + Hermes Bundle Scanner) Loaded ===");
+
+    InstallOpenIapHooks();
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        DumpAppClassesAndStrings();
+        DumpHermesBundleStrings();
     });
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
