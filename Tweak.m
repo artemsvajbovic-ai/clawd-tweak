@@ -6,13 +6,10 @@ static NSLock *gLock;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidReceiveMap;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidCompleteMap;
 
-static NSString *gDetectedProductID = @"com.aifrd.aifriendmobile.yearly";
-static NSString *gDetectedEntitlementID = @"pro";
-
 static IMP orig_dataTaskWithRequest = NULL;
 static IMP orig_sessionWithConfig = NULL;
 
-#pragma mark - Логирование в папку "Файлы" (Documents/aifriend_bypass.log)
+#pragma mark - Логирование
 
 static void BypassLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void BypassLog(NSString *format, ...) {
@@ -44,132 +41,16 @@ static void BypassLog(NSString *format, ...) {
     }
 }
 
-#pragma mark - Очистка кэша биллинга
+#pragma mark - Рекурсивный патчинг JSON (булевые, числовые и строковые тарифы)
 
-static void ClearBillingCache(void) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSDictionary<NSString *, id> *dict = [defaults dictionaryRepresentation];
-    for (NSString *key in dict.allKeys) {
-        NSString *lower = [key lowercaseString];
-        if ([lower containsString:@"revenuecat"] ||
-            [lower containsString:@"adapty"] ||
-            [lower containsString:@"superwall"] ||
-            [lower containsString:@"purchases"]) {
-            [defaults removeObjectForKey:key];
-        }
-    }
-    [defaults synchronize];
-}
-
-#pragma mark - Автоопределение Product ID и Entitlements из трафика
-
-static void SniffIdentifiersFromJSON(id jsonObj) {
-    if (![jsonObj isKindOfClass:[NSDictionary class]]) return;
-    NSDictionary *dict = (NSDictionary *)jsonObj;
-
-    NSDictionary *mapping = dict[@"product_entitlement_mapping"];
-    if ([mapping isKindOfClass:[NSDictionary class]] && mapping.count > 0) {
-        NSString *firstProd = mapping.allKeys.firstObject;
-        if ([firstProd isKindOfClass:[NSString class]] && firstProd.length > 0) {
-            gDetectedProductID = firstProd;
-            NSDictionary *info = mapping[firstProd];
-            if ([info isKindOfClass:[NSDictionary class]]) {
-                NSArray *ents = info[@"entitlements"];
-                if ([ents isKindOfClass:[NSArray class]] && ents.count > 0) {
-                    gDetectedEntitlementID = ents.firstObject;
-                }
-            }
-            BypassLog(@"Sniffed RC Mapping -> Product: %@, Entitlement: %@", gDetectedProductID, gDetectedEntitlementID);
-        }
-    }
-
-    NSArray *offerings = dict[@"offerings"];
-    if ([offerings isKindOfClass:[NSArray class]] && offerings.count > 0) {
-        NSDictionary *firstOffer = offerings.firstObject;
-        if ([firstOffer isKindOfClass:[NSDictionary class]]) {
-            NSArray *packages = firstOffer[@"packages"];
-            if ([packages isKindOfClass:[NSArray class]] && packages.count > 0) {
-                for (NSDictionary *pkg in packages) {
-                    if (![pkg isKindOfClass:[NSDictionary class]]) continue;
-                    NSString *prodID = pkg[@"platform_product_identifier"];
-                    if ([prodID isKindOfClass:[NSString class]] && prodID.length > 0) {
-                        gDetectedProductID = prodID;
-                        if ([prodID containsString:@"year"] || [prodID containsString:@"annual"]) break;
-                    }
-                }
-                BypassLog(@"Sniffed RC Offering Product -> %@", gDetectedProductID);
-            }
-        }
-    }
-}
-
-#pragma mark - Генерация фейкового ответа RevenueCat
-
-static NSString *ExtractUserIDFromRCURL(NSString *urlString) {
-    NSRange range = [urlString rangeOfString:@"/subscribers/"];
-    if (range.location == NSNotFound) return nil;
-    NSString *sub = [urlString substringFromIndex:NSMaxRange(range)];
-    NSRange slash = [sub rangeOfString:@"/"];
-    if (slash.location != NSNotFound) sub = [sub substringToIndex:slash.location];
-    NSRange query = [sub rangeOfString:@"?"];
-    if (query.location != NSNotFound) sub = [sub substringToIndex:query.location];
-    return [sub stringByRemovingPercentEncoding];
-}
-
-static NSDictionary *BuildFakeSubscriberDict(NSString *userID) {
-    NSString *appUserID = userID.length > 0 ? userID : @"$RCAnonymousID:aifriend_unlocked";
-    NSString *expires = @"2099-12-31T23:59:59Z";
-
-    NSDictionary *subData = @{
-        @"expires_date": expires,
-        @"original_purchase_date": @"2024-01-01T00:00:00Z",
-        @"purchase_date": @"2024-01-01T00:00:00Z",
-        @"store": @"app_store",
-        @"is_sandbox": @NO,
-        @"period_type": @"normal",
-        @"store_transaction_id": @"2000000849123456",
-        @"original_transaction_id": @"2000000849123456",
-        @"unsubscribe_detected_at": [NSNull null],
-        @"billing_issues_detected_at": [NSNull null],
-        @"grace_period_expires_date": [NSNull null]
-    };
-
-    NSDictionary *entData = @{
-        @"expires_date": expires,
-        @"purchase_date": @"2024-01-01T00:00:00Z",
-        @"product_identifier": gDetectedProductID,
-        @"grace_period_expires_date": [NSNull null]
-    };
-
-    return @{
-        @"request_date": @"2026-12-06T00:00:00Z",
-        @"request_date_ms": @1796515200000,
-        @"subscriber": @{
-            @"original_app_user_id": appUserID,
-            @"first_seen": @"2024-01-01T00:00:00Z",
-            @"subscriptions": @{
-                gDetectedProductID: subData
-            },
-            @"entitlements": @{
-                gDetectedEntitlementID: entData,
-                @"pro": entData,
-                @"premium": entData,
-                @"plus": entData,
-                @"vip": entData
-            }
-        }
-    };
-}
-
-#pragma mark - Рекурсивный патчинг JSON-ответов
-
-static id DeepPatchJSONObject(id obj) {
+static id DeepPatchJSONObject(id obj, BOOL *didModify) {
     if ([obj isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *mut = [(NSDictionary *)obj mutableCopy];
         for (NSString *key in [mut allKeys]) {
             NSString *lower = [key lowercaseString];
             id val = mut[key];
 
+            // 1. Булевые / числовые флаги
             if ([val isKindOfClass:[NSNumber class]]) {
                 if ([lower isEqualToString:@"is_pro"] ||
                     [lower isEqualToString:@"ispro"] ||
@@ -177,31 +58,68 @@ static id DeepPatchJSONObject(id obj) {
                     [lower isEqualToString:@"ispremium"] ||
                     [lower isEqualToString:@"is_vip"] ||
                     [lower isEqualToString:@"has_subscription"] ||
+                    [lower isEqualToString:@"has_active_subscription"] ||
                     [lower isEqualToString:@"subscribed"] ||
+                    [lower isEqualToString:@"is_subscribed"] ||
                     [lower isEqualToString:@"is_active"] ||
+                    [lower isEqualToString:@"is_paid"] ||
                     [lower isEqualToString:@"is_unlimited"] ||
-                    [lower isEqualToString:@"is_unlimited_messages"]) {
-                    mut[key] = @YES;
+                    [lower isEqualToString:@"is_unlimited_messages"] ||
+                    [lower isEqualToString:@"unlocked"] ||
+                    [lower isEqualToString:@"is_unlocked"]) {
+                    if (![val boolValue]) {
+                        mut[key] = @YES;
+                        if (didModify) *didModify = YES;
+                    }
                     continue;
                 }
                 if ([lower containsString:@"credit"] ||
                     [lower containsString:@"balance"] ||
                     [lower containsString:@"tokens"] ||
                     [lower containsString:@"coins"] ||
-                    [lower containsString:@"remaining_messages"]) {
-                    if ([val integerValue] < 10000) {
+                    [lower containsString:@"quota"] ||
+                    [lower containsString:@"limit"] ||
+                    [lower containsString:@"remaining"]) {
+                    if ([val integerValue] >= 0 && [val integerValue] < 10000) {
                         mut[key] = @99999;
+                        if (didModify) *didModify = YES;
+                    }
+                    continue;
+                }
+            }
+
+            // 2. Строковые поля тарифа / статуса подписки
+            if ([val isKindOfClass:[NSString class]]) {
+                NSString *valLower = [(NSString *)val lowercaseString];
+                if ([lower isEqualToString:@"plan"] ||
+                    [lower isEqualToString:@"tier"] ||
+                    [lower isEqualToString:@"subscription_tier"] ||
+                    [lower isEqualToString:@"subscription_plan"] ||
+                    [lower isEqualToString:@"plan_type"] ||
+                    [lower isEqualToString:@"account_type"]) {
+                    if ([valLower isEqualToString:@"free"] || [valLower isEqualToString:@"basic"] || [valLower isEqualToString:@"none"]) {
+                        mut[key] = @"pro";
+                        if (didModify) *didModify = YES;
+                        continue;
+                    }
+                }
+                if ([lower isEqualToString:@"subscription_status"] ||
+                    [lower isEqualToString:@"sub_status"]) {
+                    if ([valLower isEqualToString:@"inactive"] || [valLower isEqualToString:@"expired"] || [valLower isEqualToString:@"none"] || [valLower isEqualToString:@"free"]) {
+                        mut[key] = @"active";
+                        if (didModify) *didModify = YES;
                         continue;
                     }
                 }
             }
-            mut[key] = DeepPatchJSONObject(val);
+
+            mut[key] = DeepPatchJSONObject(val, didModify);
         }
         return mut;
     } else if ([obj isKindOfClass:[NSArray class]]) {
         NSMutableArray *arr = [NSMutableArray array];
         for (id item in (NSArray *)obj) {
-            [arr addObject:DeepPatchJSONObject(item)];
+            [arr addObject:DeepPatchJSONObject(item, didModify)];
         }
         return arr;
     }
@@ -210,38 +128,35 @@ static id DeepPatchJSONObject(id obj) {
 
 static NSData *PatchHTTPResponseIfNeeded(NSURL *url, NSData *originalData) {
     NSString *urlStr = url.absoluteString;
-    if (!urlStr) return originalData;
+    if (!urlStr || originalData.length == 0) return originalData;
 
-    if ([urlStr containsString:@"google-analytics"] ||
-        [urlStr containsString:@"crashlytics"] ||
-        [urlStr containsString:@"app-measurement.com"] ||
-        [urlStr containsString:@"firebaselogging"]) {
+    if (![urlStr containsString:@"ai-friend.io"]) {
         return originalData;
     }
 
-    BypassLog(@"HTTP -> %@", urlStr);
-
-    if ([urlStr containsString:@"revenuecat.com"]) {
-        if (originalData.length > 0) {
-            id rawJson = [NSJSONSerialization JSONObjectWithData:originalData options:0 error:nil];
-            SniffIdentifiersFromJSON(rawJson);
-        }
-        if ([urlStr containsString:@"/subscribers"] || [urlStr containsString:@"/receipts"]) {
-            NSString *userID = ExtractUserIDFromRCURL(urlStr);
-            NSDictionary *fakeDict = BuildFakeSubscriberDict(userID);
-            NSData *patched = [NSJSONSerialization dataWithJSONObject:fakeDict options:0 error:nil];
-            BypassLog(@"Patched RC Subscriber (Prod: %@, Ent: %@)", gDetectedProductID, gDetectedEntitlementID);
-            if (patched) return patched;
-        }
+    NSString *rawStr = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
+    
+    // Логируем ключевые ответы сервера для анализа структуры JSON
+    if ([urlStr containsString:@"/api/profile"] ||
+        [urlStr containsString:@"/api/check-auth"] ||
+        [urlStr containsString:@"/api/subscription"] ||
+        [urlStr containsString:@"/api/billing"] ||
+        [urlStr containsString:@"/api/plans"] ||
+        [urlStr containsString:@"/api/awareness/state"]) {
+        BypassLog(@"RAW [%@] -> %@", url.path, rawStr);
+    } else {
+        BypassLog(@"HTTP [%@]", url.path);
     }
 
-    if (originalData.length > 0) {
-        id jsonObj = [NSJSONSerialization JSONObjectWithData:originalData options:0 error:nil];
-        if (jsonObj) {
-            id patchedObj = DeepPatchJSONObject(jsonObj);
+    id jsonObj = [NSJSONSerialization JSONObjectWithData:originalData options:0 error:nil];
+    if (jsonObj) {
+        BOOL modified = NO;
+        id patchedObj = DeepPatchJSONObject(jsonObj, &modified);
+        if (modified) {
             NSData *patchedData = [NSJSONSerialization dataWithJSONObject:patchedObj options:0 error:nil];
-            if (patchedData && ![patchedData isEqualToData:originalData]) {
-                BypassLog(@"Patched Custom API JSON for %@", urlStr);
+            if (patchedData) {
+                NSString *patchedStr = [[NSString alloc] initWithData:patchedData encoding:NSUTF8StringEncoding];
+                BypassLog(@"PATCHED [%@] -> %@", url.path, patchedStr);
                 return patchedData;
             }
         }
@@ -258,18 +173,7 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRe
     if (completionHandler) {
         void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
             NSData *finalData = PatchHTTPResponseIfNeeded(url, data);
-            NSURLResponse *finalResponse = response;
-
-            if ([url.absoluteString containsString:@"revenuecat.com"] && [response isKindOfClass:[NSHTTPURLResponse class]]) {
-                NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
-                if (httpResp.statusCode != 200) {
-                    finalResponse = [[NSHTTPURLResponse alloc] initWithURL:url
-                                                                statusCode:200
-                                                               HTTPVersion:@"HTTP/1.1"
-                                                              headerFields:httpResp.allHeaderFields];
-                }
-            }
-            completionHandler(finalData, finalResponse, error);
+            completionHandler(finalData, response, error);
         };
         return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig_dataTaskWithRequest)(self, _cmd, request, wrappedHandler);
     }
@@ -279,7 +183,7 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRe
 
 static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
     NSString *urlStr = dataTask.currentRequest.URL.absoluteString ?: dataTask.originalRequest.URL.absoluteString;
-    if (urlStr && ![urlStr containsString:@"google-analytics"] && ![urlStr containsString:@"firebase"]) {
+    if (urlStr && [urlStr containsString:@"ai-friend.io"]) {
         [gLock lock];
         NSNumber *taskKey = @(dataTask.taskIdentifier);
         NSMutableData *buffer = gTaskBuffers[taskKey];
@@ -302,7 +206,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
     NSString *urlStr = url.absoluteString;
     NSValue *clsKey = [NSValue valueWithPointer:(__bridge const void *)object_getClass(self)];
 
-    if (urlStr && ![urlStr containsString:@"google-analytics"] && ![urlStr containsString:@"firebase"]) {
+    if (urlStr && [urlStr containsString:@"ai-friend.io"]) {
         [gLock lock];
         NSNumber *taskKey = @(dataTask.taskIdentifier);
         NSMutableData *buffer = gTaskBuffers[taskKey];
@@ -354,8 +258,7 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    ClearBillingCache();
-    BypassLog(@"=== AIFriend_Bypass Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v2 Loaded ===");
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
