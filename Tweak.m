@@ -14,11 +14,12 @@ static IMP orig_sessionWithConfig = NULL;
 
 #pragma mark - Логирование в папку "Файлы" (Documents/aifriend_bypass.log)
 
+static void BypassLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void BypassLog(NSString *format, ...) {
     static NSString *logPath = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         if (paths.firstObject) {
             logPath = [paths.firstObject stringByAppendingPathComponent:@"aifriend_bypass.log"];
         }
@@ -32,7 +33,7 @@ static void BypassLog(NSString *format, ...) {
 
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    
+
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
     if (fh) {
         [fh seekToEndOfFile];
@@ -47,7 +48,7 @@ static void BypassLog(NSString *format, ...) {
 
 static void ClearBillingCache(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSDictionary *dict = [defaults dictionaryRepresentation];
+    NSDictionary<NSString *, id> *dict = [defaults dictionaryRepresentation];
     for (NSString *key in dict.allKeys) {
         NSString *lower = [key lowercaseString];
         if ([lower containsString:@"revenuecat"] ||
@@ -69,12 +70,14 @@ static void SniffIdentifiersFromJSON(id jsonObj) {
     NSDictionary *mapping = dict[@"product_entitlement_mapping"];
     if ([mapping isKindOfClass:[NSDictionary class]] && mapping.count > 0) {
         NSString *firstProd = mapping.allKeys.firstObject;
-        if (firstProd.length > 0) {
+        if ([firstProd isKindOfClass:[NSString class]] && firstProd.length > 0) {
             gDetectedProductID = firstProd;
             NSDictionary *info = mapping[firstProd];
-            NSArray *ents = info[@"entitlements"];
-            if ([ents isKindOfClass:[NSArray class]] && ents.count > 0) {
-                gDetectedEntitlementID = ents.firstObject;
+            if ([info isKindOfClass:[NSDictionary class]]) {
+                NSArray *ents = info[@"entitlements"];
+                if ([ents isKindOfClass:[NSArray class]] && ents.count > 0) {
+                    gDetectedEntitlementID = ents.firstObject;
+                }
             }
             BypassLog(@"Sniffed RC Mapping -> Product: %@, Entitlement: %@", gDetectedProductID, gDetectedEntitlementID);
         }
@@ -83,16 +86,19 @@ static void SniffIdentifiersFromJSON(id jsonObj) {
     NSArray *offerings = dict[@"offerings"];
     if ([offerings isKindOfClass:[NSArray class]] && offerings.count > 0) {
         NSDictionary *firstOffer = offerings.firstObject;
-        NSArray *packages = firstOffer[@"packages"];
-        if ([packages isKindOfClass:[NSArray class]] && packages.count > 0) {
-            for (NSDictionary *pkg in packages) {
-                NSString *prodID = pkg[@"platform_product_identifier"];
-                if ([prodID isKindOfClass:[NSString class]] && prodID.length > 0) {
-                    gDetectedProductID = prodID;
-                    if ([prodID containsString:@"year"] || [prodID containsString:@"annual"]) break;
+        if ([firstOffer isKindOfClass:[NSDictionary class]]) {
+            NSArray *packages = firstOffer[@"packages"];
+            if ([packages isKindOfClass:[NSArray class]] && packages.count > 0) {
+                for (NSDictionary *pkg in packages) {
+                    if (![pkg isKindOfClass:[NSDictionary class]]) continue;
+                    NSString *prodID = pkg[@"platform_product_identifier"];
+                    if ([prodID isKindOfClass:[NSString class]] && prodID.length > 0) {
+                        gDetectedProductID = prodID;
+                        if ([prodID containsString:@"year"] || [prodID containsString:@"annual"]) break;
+                    }
                 }
+                BypassLog(@"Sniffed RC Offering Product -> %@", gDetectedProductID);
             }
-            BypassLog(@"Sniffed RC Offering Product -> %@", gDetectedProductID);
         }
     }
 }
@@ -155,7 +161,7 @@ static NSDictionary *BuildFakeSubscriberDict(NSString *userID) {
     };
 }
 
-#pragma mark - Рекурсивный патчинг JSON-ответов (RevenueCat + собственный API)
+#pragma mark - Рекурсивный патчинг JSON-ответов
 
 static id DeepPatchJSONObject(id obj) {
     if ([obj isKindOfClass:[NSDictionary class]]) {
@@ -287,7 +293,7 @@ static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLS
     }
 
     NSValue *clsKey = [NSValue valueWithPointer:(__bridge const void *)object_getClass(self)];
-    IMP orig = [gOrigDidReceiveMap[clsKey] pointerValue];
+    IMP orig = (IMP)[gOrigDidReceiveMap[clsKey] pointerValue];
     if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, dataTask, data);
 }
 
@@ -304,13 +310,13 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
         [gLock unlock];
 
         NSData *patchedData = PatchHTTPResponseIfNeeded(url, buffer);
-        IMP origReceive = [gOrigDidReceiveMap[clsKey] pointerValue];
+        IMP origReceive = (IMP)[gOrigDidReceiveMap[clsKey] pointerValue];
         if (origReceive && patchedData) {
             ((void (*)(id, SEL, id, id, id))origReceive)(self, @selector(URLSession:dataTask:didReceiveData:), session, dataTask, patchedData);
         }
     }
 
-    IMP origComplete = [gOrigDidCompleteMap[clsKey] pointerValue];
+    IMP origComplete = (IMP)[gOrigDidCompleteMap[clsKey] pointerValue];
     if (origComplete) ((void (*)(id, SEL, id, id, id))origComplete)(self, _cmd, session, dataTask, error);
 }
 
@@ -323,14 +329,14 @@ static NSURLSession *hook_sessionWithConfig(id self, SEL _cmd, NSURLSessionConfi
         if (!gOrigDidReceiveMap[clsKey]) {
             Method mReceive = class_getInstanceMethod(delClass, @selector(URLSession:dataTask:didReceiveData:));
             if (mReceive) {
-                gOrigDidReceiveMap[clsKey] = [NSValue valueWithPointer:method_getImplementation(mReceive)];
+                gOrigDidReceiveMap[clsKey] = [NSValue valueWithPointer:(void *)method_getImplementation(mReceive)];
                 method_setImplementation(mReceive, (IMP)hook_didReceiveData);
             }
         }
         if (!gOrigDidCompleteMap[clsKey]) {
             Method mComplete = class_getInstanceMethod(delClass, @selector(URLSession:task:didCompleteWithError:));
             if (mComplete) {
-                gOrigDidCompleteMap[clsKey] = [NSValue valueWithPointer:method_getImplementation(mComplete)];
+                gOrigDidCompleteMap[clsKey] = [NSValue valueWithPointer:(void *)method_getImplementation(mComplete)];
                 method_setImplementation(mComplete, (IMP)hook_didComplete);
             }
         }
