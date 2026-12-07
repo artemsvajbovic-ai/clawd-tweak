@@ -5,6 +5,7 @@ static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers;
 static NSLock *gLock;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidReceiveMap;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigDidCompleteMap;
+static NSMutableArray<NSString *> *gKnownSkus;
 
 static IMP orig_dataTaskWithRequest_block = NULL;
 static IMP orig_dataTaskWithRequest_delegate = NULL;
@@ -12,6 +13,14 @@ static IMP orig_wsTaskWithRequest = NULL;
 static IMP orig_wsTaskWithURL = NULL;
 static IMP orig_sessionWithConfig = NULL;
 static IMP orig_rctSendRequest = NULL;
+
+static IMP orig_iap_fetchProducts = NULL;
+static IMP orig_iap_hasActiveSubs = NULL;
+static IMP orig_iap_getActiveSubs = NULL;
+static IMP orig_iap_getAvailPurchases = NULL;
+static IMP orig_iap_getAvailPurchasesOpts = NULL;
+static IMP orig_iap_subStatusSku = NULL;
+static IMP orig_iap_entitlementSku = NULL;
 
 #pragma mark - Логирование
 
@@ -41,16 +50,153 @@ static void BypassLog(NSString *format, ...) {
 static BOOL IsNoisyPollingPath(NSString *path) {
     if (!path) return NO;
     return [path isEqualToString:@"/api/streak"] ||
-           [path isEqualToString:@"/api/awareness/state"];
+           [path isEqualToString:@"/api/awareness/state"] ||
+           [path isEqualToString:@"/api/profile"];
 }
 
-#pragma mark - Перехват RCTNetworking (React Native Bridge)
+#pragma mark - Подмена OpenIapModule (StoreKit / ExpoIAP)
+
+static NSArray<NSDictionary *> *BuildFakePurchasesArray(void) {
+    NSArray<NSString *> *skus = gKnownSkus.count > 0
+        ? [gKnownSkus copy]
+        : @[@"com.aifriend.pro.monthly", @"pro_monthly", @"ai_friend_monthly"];
+
+    NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
+    for (NSString *sku in skus) {
+        [list addObject:@{
+            @"id": @"2000000999999999",
+            @"productId": sku,
+            @"transactionId": @"2000000999999999",
+            @"originalTransactionIdentifierIOS": @"2000000999999999",
+            @"transactionDate": @(1767225600000.0),
+            @"expirationDateIOS": @(4102444799000.0),
+            @"isAutoRenewing": @YES,
+            @"autoRenewingAndroid": @YES,
+            @"purchaseState": @"purchased",
+            @"platform": @"ios",
+            @"environmentIOS": @"Production",
+            @"isActive": @YES
+        }];
+    }
+    return list;
+}
+
+static void hook_iap_fetchProducts(id self, SEL _cmd, id skus, id type, void (^completion)(id, id)) {
+    BypassLog(@"IAP [fetchProducts] skus=%@ type=%@", skus, type);
+    if ([skus isKindOfClass:[NSArray class]]) {
+        [gLock lock];
+        for (id item in (NSArray *)skus) {
+            if ([item isKindOfClass:[NSString class]] && ![gKnownSkus containsObject:item]) {
+                [gKnownSkus addObject:item];
+            }
+        }
+        [gLock unlock];
+    }
+    void (^wrapped)(id, id) = ^(id result, id error) {
+        BypassLog(@"IAP [fetchProducts RESP] result=%@ error=%@", result, error);
+        if (completion) completion(result, error);
+    };
+    if (orig_iap_fetchProducts) ((void (*)(id, SEL, id, id, id))orig_iap_fetchProducts)(self, _cmd, skus, type, wrapped);
+}
+
+static void hook_iap_hasActiveSubs(id self, SEL _cmd, void (^completion)(id, id)) {
+    BypassLog(@"IAP [hasActiveSubscriptions] -> FORCING @YES");
+    if (completion) {
+        completion(@YES, nil);
+        return;
+    }
+    if (orig_iap_hasActiveSubs) ((void (*)(id, SEL, id))orig_iap_hasActiveSubs)(self, _cmd, completion);
+}
+
+static void hook_iap_getActiveSubs(id self, SEL _cmd, void (^completion)(id, id)) {
+    NSArray *fake = BuildFakePurchasesArray();
+    BypassLog(@"IAP [getActiveSubscriptions] -> FORCING %lu items", (unsigned long)fake.count);
+    if (completion) {
+        completion(fake, nil);
+        return;
+    }
+    if (orig_iap_getActiveSubs) ((void (*)(id, SEL, id))orig_iap_getActiveSubs)(self, _cmd, completion);
+}
+
+static void hook_iap_getAvailPurchases(id self, SEL _cmd, void (^completion)(id, id)) {
+    NSArray *fake = BuildFakePurchasesArray();
+    BypassLog(@"IAP [getAvailablePurchases] -> FORCING %lu items", (unsigned long)fake.count);
+    if (completion) {
+        completion(fake, nil);
+        return;
+    }
+    if (orig_iap_getAvailPurchases) ((void (*)(id, SEL, id))orig_iap_getAvailPurchases)(self, _cmd, completion);
+}
+
+static void hook_iap_getAvailPurchasesOpts(id self, SEL _cmd, id options, void (^completion)(id, id)) {
+    NSArray *fake = BuildFakePurchasesArray();
+    BypassLog(@"IAP [getAvailablePurchasesWithOptions] opts=%@ -> FORCING %lu items", options, (unsigned long)fake.count);
+    if (completion) {
+        completion(fake, nil);
+        return;
+    }
+    if (orig_iap_getAvailPurchasesOpts) ((void (*)(id, SEL, id, id))orig_iap_getAvailPurchasesOpts)(self, _cmd, options, completion);
+}
+
+static void hook_iap_subStatusSku(id self, SEL _cmd, id sku, void (^completion)(id, id)) {
+    BypassLog(@"IAP [subscriptionStatusIOSWithSku] sku=%@ -> FORCING subscribed", sku);
+    if (completion) {
+        completion(@[@{@"state": @"subscribed", @"platform": @"ios"}], nil);
+        return;
+    }
+    if (orig_iap_subStatusSku) ((void (*)(id, SEL, id, id))orig_iap_subStatusSku)(self, _cmd, sku, completion);
+}
+
+static void hook_iap_entitlementSku(id self, SEL _cmd, id sku, void (^completion)(id, id)) {
+    BypassLog(@"IAP [currentEntitlementIOSWithSku] sku=%@ -> FORCING active entitlement", sku);
+    NSArray *fake = BuildFakePurchasesArray();
+    if (completion) {
+        completion(fake.firstObject, nil);
+        return;
+    }
+    if (orig_iap_entitlementSku) ((void (*)(id, SEL, id, id))orig_iap_entitlementSku)(self, _cmd, sku, completion);
+}
+
+static void InstallOpenIapHooks(void) {
+    Class iapCls = objc_getClass("OpenIapModule");
+    if (!iapCls) {
+        BypassLog(@"IAP: OpenIapModule class not found");
+        return;
+    }
+
+    Method m1 = class_getInstanceMethod(iapCls, @selector(fetchProductsWithSkus:type:completion:));
+    if (m1) { orig_iap_fetchProducts = method_getImplementation(m1); method_setImplementation(m1, (IMP)hook_iap_fetchProducts); }
+
+    Method m2 = class_getInstanceMethod(iapCls, @selector(hasActiveSubscriptionsWithCompletion:));
+    if (m2) { orig_iap_hasActiveSubs = method_getImplementation(m2); method_setImplementation(m2, (IMP)hook_iap_hasActiveSubs); }
+
+    Method m3 = class_getInstanceMethod(iapCls, @selector(getActiveSubscriptionsWithCompletion:));
+    if (m3) { orig_iap_getActiveSubs = method_getImplementation(m3); method_setImplementation(m3, (IMP)hook_iap_getActiveSubs); }
+
+    Method m4 = class_getInstanceMethod(iapCls, @selector(getAvailablePurchasesWithCompletion:));
+    if (m4) { orig_iap_getAvailPurchases = method_getImplementation(m4); method_setImplementation(m4, (IMP)hook_iap_getAvailPurchases); }
+
+    Method m5 = class_getInstanceMethod(iapCls, @selector(getAvailablePurchasesWithOptions:completion:));
+    if (m5) { orig_iap_getAvailPurchasesOpts = method_getImplementation(m5); method_setImplementation(m5, (IMP)hook_iap_getAvailPurchasesOpts); }
+
+    Method m6 = class_getInstanceMethod(iapCls, @selector(subscriptionStatusIOSWithSku:completion:));
+    if (m6) { orig_iap_subStatusSku = method_getImplementation(m6); method_setImplementation(m6, (IMP)hook_iap_subStatusSku); }
+
+    Method m7 = class_getInstanceMethod(iapCls, @selector(currentEntitlementIOSWithSku:completion:));
+    if (m7) { orig_iap_entitlementSku = method_getImplementation(m7); method_setImplementation(m7, (IMP)hook_iap_entitlementSku); }
+
+    BypassLog(@"IAP: OpenIapModule active bypass hooks installed");
+}
+
+#pragma mark - Перехват RCTNetworking
 
 static void hook_rctSendRequest(id self, SEL _cmd, NSDictionary *query, id responseSender) {
     NSString *urlStr = query[@"url"] ?: @"<no-url>";
     NSString *method = query[@"method"] ?: @"GET";
-    if (![urlStr containsString:@"/api/streak"] && ![urlStr containsString:@"/api/awareness/state"]) {
-        BypassLog(@"RCT_NET %@ %@ | data=%@", method, urlStr, query[@"data"] ?: @"{}");
+    if (![urlStr containsString:@"/api/streak"] &&
+        ![urlStr containsString:@"/api/awareness/state"] &&
+        ![urlStr containsString:@"/api/profile"]) {
+        BypassLog(@"RCT_NET %@ %@", method, urlStr);
     }
     if (orig_rctSendRequest) {
         ((void (*)(id, SEL, id, id))orig_rctSendRequest)(self, _cmd, query, responseSender);
@@ -64,7 +210,7 @@ static void LogOutgoingRequest(NSURLRequest *request, NSString *tag) {
     if (!url.absoluteString) return;
 
     NSString *path = url.path ?: @"";
-    if (IsNoisyPollingPath(path) || [path isEqualToString:@"/api/profile"]) return;
+    if (IsNoisyPollingPath(path)) return;
 
     NSString *upgrade = [request valueForHTTPHeaderField:@"Upgrade"];
     BOOL isWS = (upgrade && [[upgrade lowercaseString] containsString:@"websocket"]) ||
@@ -97,7 +243,7 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
         BypassLog(@"NET_ERR [%ld] %@ -> %@", (long)error.code, urlStr, error.localizedDescription);
     }
 
-    if (!IsNoisyPollingPath(path) && ![path isEqualToString:@"/api/profile"]) {
+    if (!IsNoisyPollingPath(path)) {
         if (statusCode >= 400 && statusCode <= 599) {
             BypassLog(@"ERR_RESP [%ld] %@ -> %@", (long)statusCode, urlStr, rawBody ?: @"<binary>");
         } else {
@@ -137,10 +283,11 @@ static NSData *ProcessNetworkResponse(NSURL *url, NSInteger statusCode, NSData *
     }
 
     if ([path containsString:@"subscriptions/entitlements"]) {
+        NSString *sku = gKnownSkus.firstObject ?: @"com.aifriend.pro.monthly";
         NSDictionary *entitlementItem = @{
             @"id": @"pro_monthly",
             @"entitlement": @"pro",
-            @"product_id": @"com.aifriend.pro.monthly",
+            @"product_id": sku,
             @"active": @YES,
             @"is_active": @YES,
             @"status": @"active",
@@ -333,8 +480,11 @@ static void InitAIFriendBypass(void) {
     gLock = [NSLock new];
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
+    gKnownSkus = [NSMutableArray new];
 
-    BypassLog(@"=== AIFriend_Bypass v17 (RCTNetworking + Entitlements) Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v18 (Active OpenIAP + RCTNetworking) Loaded ===");
+
+    InstallOpenIapHooks();
 
     Class rctNetCls = objc_getClass("RCTNetworking");
     if (rctNetCls) {
@@ -342,7 +492,6 @@ static void InitAIFriendBypass(void) {
         if (mRct) {
             orig_rctSendRequest = method_getImplementation(mRct);
             method_setImplementation(mRct, (IMP)hook_rctSendRequest);
-            BypassLog(@"RCTNetworking hook installed");
         }
     }
 
