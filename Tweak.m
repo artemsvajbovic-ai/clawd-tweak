@@ -41,124 +41,80 @@ static void BypassLog(NSString *format, ...) {
     }
 }
 
-#pragma mark - Рекурсивный патчинг JSON (булевые, числовые и строковые тарифы)
+#pragma mark - Точечный патчинг ответов api.ai-friend.io
 
-static id DeepPatchJSONObject(id obj, BOOL *didModify) {
-    if ([obj isKindOfClass:[NSDictionary class]]) {
-        NSMutableDictionary *mut = [(NSDictionary *)obj mutableCopy];
-        for (NSString *key in [mut allKeys]) {
-            NSString *lower = [key lowercaseString];
-            id val = mut[key];
-
-            // 1. Булевые / числовые флаги
-            if ([val isKindOfClass:[NSNumber class]]) {
-                if ([lower isEqualToString:@"is_pro"] ||
-                    [lower isEqualToString:@"ispro"] ||
-                    [lower isEqualToString:@"is_premium"] ||
-                    [lower isEqualToString:@"ispremium"] ||
-                    [lower isEqualToString:@"is_vip"] ||
-                    [lower isEqualToString:@"has_subscription"] ||
-                    [lower isEqualToString:@"has_active_subscription"] ||
-                    [lower isEqualToString:@"subscribed"] ||
-                    [lower isEqualToString:@"is_subscribed"] ||
-                    [lower isEqualToString:@"is_active"] ||
-                    [lower isEqualToString:@"is_paid"] ||
-                    [lower isEqualToString:@"is_unlimited"] ||
-                    [lower isEqualToString:@"is_unlimited_messages"] ||
-                    [lower isEqualToString:@"unlocked"] ||
-                    [lower isEqualToString:@"is_unlocked"]) {
-                    if (![val boolValue]) {
-                        mut[key] = @YES;
-                        if (didModify) *didModify = YES;
-                    }
-                    continue;
-                }
-                if ([lower containsString:@"credit"] ||
-                    [lower containsString:@"balance"] ||
-                    [lower containsString:@"tokens"] ||
-                    [lower containsString:@"coins"] ||
-                    [lower containsString:@"quota"] ||
-                    [lower containsString:@"limit"] ||
-                    [lower containsString:@"remaining"]) {
-                    if ([val integerValue] >= 0 && [val integerValue] < 10000) {
-                        mut[key] = @99999;
-                        if (didModify) *didModify = YES;
-                    }
-                    continue;
-                }
-            }
-
-            // 2. Строковые поля тарифа / статуса подписки
-            if ([val isKindOfClass:[NSString class]]) {
-                NSString *valLower = [(NSString *)val lowercaseString];
-                if ([lower isEqualToString:@"plan"] ||
-                    [lower isEqualToString:@"tier"] ||
-                    [lower isEqualToString:@"subscription_tier"] ||
-                    [lower isEqualToString:@"subscription_plan"] ||
-                    [lower isEqualToString:@"plan_type"] ||
-                    [lower isEqualToString:@"account_type"]) {
-                    if ([valLower isEqualToString:@"free"] || [valLower isEqualToString:@"basic"] || [valLower isEqualToString:@"none"]) {
-                        mut[key] = @"pro";
-                        if (didModify) *didModify = YES;
-                        continue;
-                    }
-                }
-                if ([lower isEqualToString:@"subscription_status"] ||
-                    [lower isEqualToString:@"sub_status"]) {
-                    if ([valLower isEqualToString:@"inactive"] || [valLower isEqualToString:@"expired"] || [valLower isEqualToString:@"none"] || [valLower isEqualToString:@"free"]) {
-                        mut[key] = @"active";
-                        if (didModify) *didModify = YES;
-                        continue;
-                    }
-                }
-            }
-
-            mut[key] = DeepPatchJSONObject(val, didModify);
-        }
-        return mut;
-    } else if ([obj isKindOfClass:[NSArray class]]) {
-        NSMutableArray *arr = [NSMutableArray array];
-        for (id item in (NSArray *)obj) {
-            [arr addObject:DeepPatchJSONObject(item, didModify)];
-        }
-        return arr;
-    }
-    return obj;
-}
-
-static NSData *PatchHTTPResponseIfNeeded(NSURL *url, NSData *originalData) {
+static NSData *PatchAIFriendJSON(NSURL *url, NSData *originalData) {
     NSString *urlStr = url.absoluteString;
     if (!urlStr || originalData.length == 0) return originalData;
+    if (![urlStr containsString:@"ai-friend.io"]) return originalData;
 
-    if (![urlStr containsString:@"ai-friend.io"]) {
-        return originalData;
+    id jsonObj = [NSJSONSerialization JSONObjectWithData:originalData options:NSJSONReadingMutableContainers error:nil];
+    if (![jsonObj isKindOfClass:[NSMutableDictionary class]]) return originalData;
+
+    NSMutableDictionary *root = (NSMutableDictionary *)jsonObj;
+    BOOL modified = NO;
+
+    // 1. Патчинг /api/profile
+    if ([urlStr containsString:@"/api/profile"]) {
+        // Активируем объект subscription
+        root[@"subscription"] = [@{
+            @"active": @YES,
+            @"status": @"active",
+            @"started_at": @"2026-01-01T00:00:00Z",
+            @"ends_at": @"2099-12-31T23:59:59Z",
+            @"auto_renew": @YES,
+            @"provider": @"apple",
+            @"days_left": @9999
+        } mutableCopy];
+
+        // Выставляем лимиты и остатки (не трогая used_tokens и tokens_frozen)
+        root[@"chars_remaining"] = @999999;
+        root[@"char_limit"] = @999999;
+        root[@"extra_tokens"] = @999999;
+        root[@"bonus_points"] = @99999;
+        root[@"tokens_frozen"] = @NO;
+        root[@"can_purchase_tokens"] = @YES;
+
+        if ([root[@"token_usage"] isKindOfClass:[NSMutableDictionary class]]) {
+            NSMutableDictionary *tu = root[@"token_usage"];
+            tu[@"used_tokens"] = @0;
+            tu[@"limit_tokens"] = @999999;
+        }
+
+        if ([root[@"monthly_usage"] isKindOfClass:[NSMutableDictionary class]]) {
+            NSMutableDictionary *mu = root[@"monthly_usage"];
+            mu[@"used_tokens"] = @0;
+            mu[@"total_pool"] = @999999;
+            mu[@"rollover_tokens"] = @999999;
+            mu[@"usage_percent"] = @0.0;
+        }
+
+        if ([root[@"subscription_plan"] isKindOfClass:[NSMutableDictionary class]]) {
+            NSMutableDictionary *sp = root[@"subscription_plan"];
+            sp[@"daily_token_limit"] = @999999;
+            sp[@"daily_char_limit"] = @999999;
+        }
+
+        modified = YES;
     }
 
-    NSString *rawStr = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
-    
-    // Логируем ключевые ответы сервера для анализа структуры JSON
-    if ([urlStr containsString:@"/api/profile"] ||
-        [urlStr containsString:@"/api/check-auth"] ||
-        [urlStr containsString:@"/api/subscription"] ||
-        [urlStr containsString:@"/api/billing"] ||
-        [urlStr containsString:@"/api/plans"] ||
-        [urlStr containsString:@"/api/awareness/state"]) {
-        BypassLog(@"RAW [%@] -> %@", url.path, rawStr);
-    } else {
-        BypassLog(@"HTTP [%@]", url.path);
+    // 2. Патчинг /api/streak
+    if ([urlStr containsString:@"/api/streak"]) {
+        root[@"extra_tokens"] = @999999;
+        modified = YES;
     }
 
-    id jsonObj = [NSJSONSerialization JSONObjectWithData:originalData options:0 error:nil];
-    if (jsonObj) {
-        BOOL modified = NO;
-        id patchedObj = DeepPatchJSONObject(jsonObj, &modified);
-        if (modified) {
-            NSData *patchedData = [NSJSONSerialization dataWithJSONObject:patchedObj options:0 error:nil];
-            if (patchedData) {
-                NSString *patchedStr = [[NSString alloc] initWithData:patchedData encoding:NSUTF8StringEncoding];
-                BypassLog(@"PATCHED [%@] -> %@", url.path, patchedStr);
-                return patchedData;
-            }
+    // 3. Патчинг /api/voices (если у голосов есть флаги locked / is_pro / premium_only)
+    if ([urlStr containsString:@"/api/voices"]) {
+        NSString *rawVoices = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
+        BypassLog(@"RAW [/api/voices] -> %@", rawVoices);
+    }
+
+    if (modified) {
+        NSData *patchedData = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+        if (patchedData) {
+            BypassLog(@"PATCHED [%@] OK", url.path);
+            return patchedData;
         }
     }
 
@@ -172,7 +128,7 @@ static NSURLSessionDataTask *hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRe
 
     if (completionHandler) {
         void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSData *finalData = PatchHTTPResponseIfNeeded(url, data);
+            NSData *finalData = PatchAIFriendJSON(url, data);
             completionHandler(finalData, response, error);
         };
         return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig_dataTaskWithRequest)(self, _cmd, request, wrappedHandler);
@@ -213,7 +169,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
         [gTaskBuffers removeObjectForKey:taskKey];
         [gLock unlock];
 
-        NSData *patchedData = PatchHTTPResponseIfNeeded(url, buffer);
+        NSData *patchedData = PatchAIFriendJSON(url, buffer);
         IMP origReceive = (IMP)[gOrigDidReceiveMap[clsKey] pointerValue];
         if (origReceive && patchedData) {
             ((void (*)(id, SEL, id, id, id))origReceive)(self, @selector(URLSession:dataTask:didReceiveData:), session, dataTask, patchedData);
@@ -258,7 +214,7 @@ static void InitAIFriendBypass(void) {
     gOrigDidReceiveMap = [NSMutableDictionary new];
     gOrigDidCompleteMap = [NSMutableDictionary new];
 
-    BypassLog(@"=== AIFriend_Bypass v2 Loaded ===");
+    BypassLog(@"=== AIFriend_Bypass v3 Loaded ===");
 
     Method mSessionConfig = class_getClassMethod(objc_getClass("NSURLSession"), @selector(sessionWithConfiguration:delegate:delegateQueue:));
     if (mSessionConfig) {
