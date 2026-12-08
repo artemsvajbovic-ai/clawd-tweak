@@ -1,32 +1,9 @@
 #import <Foundation/Foundation.h>
-#import <Security/Security.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
 // ============================================================================
-// 1. dyld Interposing для полного байпаса SSL Pinning / TLS (-1200)
-// ============================================================================
-
-#define DYLD_INTERPOSE(_replacement, _replacee) \
-   __attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
-   __attribute__((section ("__DATA,__interpose"))) = { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
-
-static bool hooked_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
-    (void)trust;
-    if (error) *error = NULL;
-    return true;
-}
-DYLD_INTERPOSE(hooked_SecTrustEvaluateWithError, SecTrustEvaluateWithError)
-
-static OSStatus hooked_SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
-    (void)trust;
-    if (result) *result = kSecTrustResultProceed;
-    return errSecSuccess;
-}
-DYLD_INTERPOSE(hooked_SecTrustEvaluate, SecTrustEvaluate)
-
-// ============================================================================
-// 2. Потокобезопасный логгер в Documents/traffic_dump.txt
+// 1. Потокобезопасный логгер в Documents/traffic_dump.txt
 // ============================================================================
 
 static NSString *GetDumpFilePath(void) {
@@ -70,6 +47,12 @@ static void AppendTrafficLog(NSString *block) {
     });
 }
 
+static BOOL ShouldIgnoreURL(NSString *urlStr) {
+    if (!urlStr) return NO;
+    return [urlStr containsString:@"clickstream.sberbank.ru"] ||
+           [urlStr containsString:@"/api/televizor/"];
+}
+
 static NSString *FormatBodyData(NSData *data) {
     if (!data || data.length == 0) return @"<empty>";
     NSString *utf8 = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -93,10 +76,7 @@ static NSString *FormatBodyData(NSData *data) {
 static void LogRequest(NSString *tag, NSURLRequest *request, NSData *explicitBody) {
     if (!request) return;
     NSString *urlStr = request.URL.absoluteString ?: @"<nil>";
-    // Фильтруем спам clickstream, чтобы не забивал лог (при желании можно закомментировать)
-    if ([urlStr containsString:@"clickstream.sberbank.ru"]) {
-        return;
-    }
+    if (ShouldIgnoreURL(urlStr)) return;
 
     NSData *body = explicitBody ?: request.HTTPBody;
     NSMutableString *out = [NSMutableString stringWithFormat:@">>> [%@] %@ %@\nHeaders: %@\n",
@@ -110,11 +90,9 @@ static void LogRequest(NSString *tag, NSURLRequest *request, NSData *explicitBod
     AppendTrafficLog(out);
 }
 
-static void LogResponse(NSString *tag, NSURLResponse *response, NSData *data, NSError *error) {
-    NSString *urlStr = response.URL.absoluteString ?: @"<nil>";
-    if ([urlStr containsString:@"clickstream.sberbank.ru"]) {
-        return;
-    }
+static void LogResponse(NSString *tag, NSURLResponse *response, NSURLRequest *origReq, NSData *data, NSError *error) {
+    NSString *urlStr = response.URL.absoluteString ?: origReq.URL.absoluteString ?: @"<nil>";
+    if (ShouldIgnoreURL(urlStr)) return;
 
     NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
     NSMutableString *out = [NSMutableString stringWithFormat:@"<<< [%@] STATUS %ld | %@\n",
@@ -134,7 +112,7 @@ static void LogResponse(NSString *tag, NSURLResponse *response, NSData *data, NS
 }
 
 // ============================================================================
-// 3. Буфер для делегатских задач (Swift async/await и Alamofire)
+// 2. Буфер для делегатских задач и дефолтный SSL-делегат для nil-сессий
 // ============================================================================
 
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBuffers;
@@ -168,12 +146,72 @@ static NSData *BufferPopData(NSURLSessionTask *task) {
     return result;
 }
 
+static id CreateCredentialForTrust(SecTrustRef trust) {
+    if (!trust) return nil;
+    Class credCls = NSClassFromString(@"NSURLCredential");
+    SEL sel = NSSelectorFromString(@"credentialForTrust:");
+    if (credCls && [credCls respondsToSelector:sel]) {
+        return ((id (*)(id, SEL, SecTrustRef))objc_msgSend)(credCls, sel, trust);
+    }
+    return nil;
+}
+
+// Делегат-заглушка для сессий, созданных без делегата (sharedSession и sessionWithConfiguration:)
+@interface RebaseFallbackDelegate : NSObject <NSURLSessionDelegate, NSURLSessionTaskDelegate>
++ (instancetype)shared;
+@end
+
+@implementation RebaseFallbackDelegate
+
++ (instancetype)shared {
+    static RebaseFallbackDelegate *inst;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[RebaseFallbackDelegate alloc] init];
+    });
+    return inst;
+}
+
+- (void)URLSession:(NSURLSession *)session
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    (void)session;
+    if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+        challenge.protectionSpace.serverTrust != NULL) {
+        id cred = CreateCredentialForTrust(challenge.protectionSpace.serverTrust);
+        if (cred) {
+            completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
+            return;
+        }
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    (void)session;
+    (void)task;
+    if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+        challenge.protectionSpace.serverTrust != NULL) {
+        id cred = CreateCredentialForTrust(challenge.protectionSpace.serverTrust);
+        if (cred) {
+            completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
+            return;
+        }
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+
+@end
+
 // ============================================================================
-// 4. Свизлинг делегатов
+// 3. Свизлинг кастомных делегатов приложения
 // ============================================================================
 
 static void HookDelegateClass(Class delegateClass) {
-    if (!delegateClass) return;
+    if (!delegateClass || delegateClass == [RebaseFallbackDelegate class]) return;
 
     static NSMutableSet<NSString *> *hookedClasses;
     static dispatch_once_t onceToken;
@@ -193,9 +231,11 @@ static void HookDelegateClass(Class delegateClass) {
         (void)session;
         if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
             challenge.protectionSpace.serverTrust != NULL) {
-            NSURLCredential *cred = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
-            completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
-            return;
+            id cred = CreateCredentialForTrust(challenge.protectionSpace.serverTrust);
+            if (cred) {
+                completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
+                return;
+            }
         }
         completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
     });
@@ -208,9 +248,11 @@ static void HookDelegateClass(Class delegateClass) {
         (void)task;
         if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
             challenge.protectionSpace.serverTrust != NULL) {
-            NSURLCredential *cred = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
-            completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
-            return;
+            id cred = CreateCredentialForTrust(challenge.protectionSpace.serverTrust);
+            if (cred) {
+                completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
+                return;
+            }
         }
         completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
     });
@@ -234,17 +276,8 @@ static void HookDelegateClass(Class delegateClass) {
 
     IMP hookedCompleteIMP = imp_implementationWithBlock(^(id self, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
         NSData *fullBody = BufferPopData(task);
-        NSURLResponse *resp = task.response;
-        if (!resp && task.currentRequest) {
-            // Если ответ не пришел (ошибка сети), логируем URL из запроса
-            NSString *urlStr = task.currentRequest.URL.absoluteString ?: @"<nil>";
-            if (![urlStr containsString:@"clickstream.sberbank.ru"]) {
-                AppendTrafficLog([NSString stringWithFormat:@"<<< [DELEGATE-ERR] %@ | Error: %@ (code %ld)",
-                                  urlStr, error.localizedDescription, (long)error.code]);
-            }
-        } else {
-            LogResponse(@"DELEGATE", resp, fullBody, error);
-        }
+        NSURLRequest *req = task.currentRequest ?: task.originalRequest;
+        LogResponse(@"DELEGATE", task.response, req, fullBody, error);
         if (origCompleteIMP) {
             ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *))origCompleteIMP)(self, didCompleteSel, session, task, error);
         }
@@ -253,7 +286,7 @@ static void HookDelegateClass(Class delegateClass) {
 }
 
 // ============================================================================
-// 5. Свизлинг NSURLSession и NSURLSessionTask
+// 4. Свизлинг NSURLSession (включая sharedSession и sessionWithConfiguration:)
 // ============================================================================
 
 static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMethod) {
@@ -274,16 +307,34 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
 
 @implementation NSURLSession (RebaseSniffer)
 
++ (NSURLSession *)rebase_sharedSession {
+    static NSURLSession *customShared;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        customShared = [self rebase_sessionWithConfiguration:cfg
+                                                    delegate:[RebaseFallbackDelegate shared]
+                                               delegateQueue:nil];
+    });
+    return customShared;
+}
+
++ (NSURLSession *)rebase_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration {
+    return [self rebase_sessionWithConfiguration:configuration
+                                        delegate:[RebaseFallbackDelegate shared]
+                                   delegateQueue:nil];
+}
+
 + (NSURLSession *)rebase_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration
                                          delegate:(id<NSURLSessionDelegate>)delegate
                                     delegateQueue:(NSOperationQueue *)queue {
+    id<NSURLSessionDelegate> effectiveDelegate = delegate ?: [RebaseFallbackDelegate shared];
     if (delegate) {
         HookDelegateClass([delegate class]);
     }
-    return [self rebase_sessionWithConfiguration:configuration delegate:delegate delegateQueue:queue];
+    return [self rebase_sessionWithConfiguration:configuration delegate:effectiveDelegate delegateQueue:queue];
 }
 
-// Ловим Swift async/await: URLSession.data(for:) -> dataTaskWithRequest: (1 аргумент!)
 - (NSURLSessionDataTask *)rebase_dataTaskWithRequest:(NSURLRequest *)request {
     if (self.delegate) {
         HookDelegateClass([self.delegate class]);
@@ -311,7 +362,7 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
 
     LogRequest(@"DATA-BLOCK", request, nil);
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        LogResponse(@"DATA-BLOCK", response, data, error);
+        LogResponse(@"DATA-BLOCK", response, request, data, error);
         completionHandler(data, response, error);
     };
     return [self rebase_dataTaskWithRequest:request completionHandler:wrapped];
@@ -326,7 +377,7 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
         return [self rebase_uploadTaskWithRequest:request fromData:bodyData completionHandler:nil];
     }
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        LogResponse(@"UPLOAD-BLOCK", response, data, error);
+        LogResponse(@"UPLOAD-BLOCK", response, request, data, error);
         completionHandler(data, response, error);
     };
     return [self rebase_uploadTaskWithRequest:request fromData:bodyData completionHandler:wrapped];
@@ -334,7 +385,6 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
 
 @end
 
-// Ловим любой resume() на уровне NSURLSessionTask (включая __NSCFLocalDataTask)
 @interface NSURLSessionTask (RebaseResumeHook)
 @end
 
@@ -367,7 +417,7 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
 @end
 
 // ============================================================================
-// 6. Точка входа при загрузке dylib
+// 5. Точка входа при загрузке dylib
 // ============================================================================
 
 __attribute__((constructor))
@@ -377,6 +427,14 @@ static void RebaseSnifferInit(void) {
         gBufferQueue = dispatch_queue_create("com.rebase.traffic.buffers", DISPATCH_QUEUE_SERIAL);
 
         Class sessionCls = [NSURLSession class];
+        SwizzleMethod(sessionCls,
+                      @selector(sharedSession),
+                      @selector(rebase_sharedSession),
+                      YES);
+        SwizzleMethod(sessionCls,
+                      @selector(sessionWithConfiguration:),
+                      @selector(rebase_sessionWithConfiguration:),
+                      YES);
         SwizzleMethod(sessionCls,
                       @selector(sessionWithConfiguration:delegate:delegateQueue:),
                       @selector(rebase_sessionWithConfiguration:delegate:delegateQueue:),
@@ -404,6 +462,6 @@ static void RebaseSnifferInit(void) {
                       NO);
 
         NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v2 initialized. Bundle: %@", bundleId]);
+        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v4 initialized. Bundle: %@", bundleId]);
     }
 }
