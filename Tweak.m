@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -113,7 +114,7 @@ static void LogResponse(NSString *tag, NSURLResponse *response, NSURLRequest *or
 }
 
 // ============================================================================
-// 2. Буфер для задач (по указателю задачи) + дедупликация логов ответа
+// 2. Буфер для задач (поддержка NSData и dispatch_data_t)
 // ============================================================================
 
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBuffers;
@@ -124,8 +125,31 @@ static NSString *TaskKey(id task) {
     return [NSString stringWithFormat:@"%p", (void *)task];
 }
 
-static void BufferAppendData(id task, NSData *chunk) {
-    if (!task || !chunk.length) return;
+static void BufferAppendAnyData(id task, id rawData) {
+    if (!task || !rawData) return;
+
+    NSData *chunk = nil;
+    if ([rawData isKindOfClass:[NSData class]]) {
+        chunk = (NSData *)rawData;
+    } else {
+        // dispatch_data_t в iOS поддерживает dispatch_data_apply
+        dispatch_data_t ddata = (dispatch_data_t)rawData;
+        size_t total = dispatch_data_get_size(ddata);
+        if (total > 0) {
+            NSMutableData *tmp = [NSMutableData dataWithCapacity:total];
+            dispatch_data_apply(ddata, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
+                (void)region;
+                (void)offset;
+                if (buffer && size > 0) {
+                    [tmp appendBytes:buffer length:size];
+                }
+                return true;
+            });
+            chunk = tmp;
+        }
+    }
+
+    if (!chunk || chunk.length == 0) return;
     NSString *key = TaskKey(task);
     dispatch_sync(gBufferQueue, ^{
         NSMutableData *buf = gTaskBuffers[key];
@@ -159,7 +183,7 @@ static NSData *BufferPopDataOnce(id task, BOOL *alreadyLogged) {
 }
 
 // ============================================================================
-// 3. SSL-делегат для пробития TLS-пининга (без линковки Security.framework)
+// 3. SSL-делегат для пробития TLS-пининга
 // ============================================================================
 
 static id CreateCredentialForTrust(SecTrustRef trust) {
@@ -274,7 +298,7 @@ static void HookDelegateClass(Class delegateClass) {
     IMP origReceiveIMP = origReceiveMethod ? method_getImplementation(origReceiveMethod) : NULL;
 
     IMP hookedReceiveIMP = imp_implementationWithBlock(^(id self, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
-        BufferAppendData(dataTask, data);
+        BufferAppendAnyData(dataTask, data);
         if (origReceiveIMP) {
             ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origReceiveIMP)(self, didReceiveDataSel, session, dataTask, data);
         }
@@ -300,7 +324,72 @@ static void HookDelegateClass(Class delegateClass) {
 }
 
 // ============================================================================
-// 4. Свизлинг NSURLSession и внутренних колбэков __NSCFLocalDataTask
+// 4. Свизлинг внутренних колбэков CFNetwork (все варианты сигнатур iOS 17-27)
+// ============================================================================
+
+static void HookInternalCFNetworkTaskClasses(void) {
+    NSArray<NSString *> *classNames = @[
+        @"__NSCFLocalDataTask",
+        @"__NSCFLocalSessionTask",
+        @"__NSCFURLSessionTask"
+    ];
+
+    SEL selData1 = NSSelectorFromString(@"_onqueue_didReceiveData:");
+    SEL selData2 = NSSelectorFromString(@"_onqueue_didReceiveData:newData:");
+    SEL selDisp1 = NSSelectorFromString(@"_onqueue_didReceiveDispatchData:completion:");
+    SEL selFinish = NSSelectorFromString(@"_onqueue_didFinishWithError:");
+
+    for (NSString *clsName in classNames) {
+        Class cls = NSClassFromString(clsName);
+        if (!cls) continue;
+
+        Method mData1 = class_getInstanceMethod(cls, selData1);
+        if (mData1) {
+            IMP orig = method_getImplementation(mData1);
+            method_setImplementation(mData1, imp_implementationWithBlock(^(id self, id data) {
+                BufferAppendAnyData(self, data);
+                ((void (*)(id, SEL, id))orig)(self, selData1, data);
+            }));
+        }
+
+        Method mData2 = class_getInstanceMethod(cls, selData2);
+        if (mData2) {
+            IMP orig = method_getImplementation(mData2);
+            method_setImplementation(mData2, imp_implementationWithBlock(^(id self, id d1, id d2) {
+                BufferAppendAnyData(self, d1);
+                BufferAppendAnyData(self, d2);
+                ((void (*)(id, SEL, id, id))orig)(self, selData2, d1, d2);
+            }));
+        }
+
+        Method mDisp1 = class_getInstanceMethod(cls, selDisp1);
+        if (mDisp1) {
+            IMP orig = method_getImplementation(mDisp1);
+            method_setImplementation(mDisp1, imp_implementationWithBlock(^(id self, id ddata, id completion) {
+                BufferAppendAnyData(self, ddata);
+                ((void (*)(id, SEL, id, id))orig)(self, selDisp1, ddata, completion);
+            }));
+        }
+
+        Method mFinish = class_getInstanceMethod(cls, selFinish);
+        if (mFinish) {
+            IMP orig = method_getImplementation(mFinish);
+            method_setImplementation(mFinish, imp_implementationWithBlock(^(id self, NSError *error) {
+                BOOL seen = NO;
+                NSData *fullBody = BufferPopDataOnce(self, &seen);
+                if (!seen && [self isKindOfClass:[NSURLSessionTask class]]) {
+                    NSURLSessionTask *task = (NSURLSessionTask *)self;
+                    NSURLRequest *req = task.currentRequest ?: task.originalRequest;
+                    LogResponse(@"TASK-RESP", task.response, req, fullBody, error);
+                }
+                ((void (*)(id, SEL, NSError *))orig)(self, selFinish, error);
+            }));
+        }
+    }
+}
+
+// ============================================================================
+// 5. Свизлинг NSURLSession, NSURLSessionTask и UIApplication openURL
 // ============================================================================
 
 static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMethod) {
@@ -317,47 +406,21 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
     }
 }
 
-static void HookInternalCFNetworkTaskClasses(void) {
-    NSArray<NSString *> *classNames = @[
-        @"__NSCFLocalDataTask",
-        @"__NSCFLocalSessionTask",
-        @"__NSCFURLSessionTask"
-    ];
+@interface UIApplication (RebaseDeeplinkHook)
+@end
 
-    SEL onQueueDataSel = NSSelectorFromString(@"_onqueue_didReceiveData:");
-    SEL onQueueFinishSel = NSSelectorFromString(@"_onqueue_didFinishWithError:");
+@implementation UIApplication (RebaseDeeplinkHook)
 
-    for (NSString *clsName in classNames) {
-        Class cls = NSClassFromString(clsName);
-        if (!cls) continue;
-
-        Method mData = class_getInstanceMethod(cls, onQueueDataSel);
-        if (mData) {
-            IMP origDataIMP = method_getImplementation(mData);
-            IMP newDataIMP = imp_implementationWithBlock(^(id self, NSData *data) {
-                BufferAppendData(self, data);
-                ((void (*)(id, SEL, NSData *))origDataIMP)(self, onQueueDataSel, data);
-            });
-            method_setImplementation(mData, newDataIMP);
-        }
-
-        Method mFinish = class_getInstanceMethod(cls, onQueueFinishSel);
-        if (mFinish) {
-            IMP origFinishIMP = method_getImplementation(mFinish);
-            IMP newFinishIMP = imp_implementationWithBlock(^(id self, NSError *error) {
-                BOOL seen = NO;
-                NSData *fullBody = BufferPopDataOnce(self, &seen);
-                if (!seen && [self isKindOfClass:[NSURLSessionTask class]]) {
-                    NSURLSessionTask *task = (NSURLSessionTask *)self;
-                    NSURLRequest *req = task.currentRequest ?: task.originalRequest;
-                    LogResponse(@"TASK-RESP", task.response, req, fullBody, error);
-                }
-                ((void (*)(id, SEL, NSError *))origFinishIMP)(self, onQueueFinishSel, error);
-            });
-            method_setImplementation(mFinish, newFinishIMP);
-        }
-    }
+- (void)rebase_openURL:(NSURL *)url
+               options:(NSDictionary<UIApplicationOpenExternalURLOptionsKey, id> *)options
+     completionHandler:(void (^)(BOOL success))completion {
+    AppendTrafficLog([NSString stringWithFormat:@"==> [OPEN-URL] %@\nOptions: %@",
+                      url.absoluteString ?: @"<nil>",
+                      options ?: @{}]);
+    [self rebase_openURL:url options:options completionHandler:completion];
 }
+
+@end
 
 @interface NSURLSession (RebaseSniffer)
 @end
@@ -474,7 +537,7 @@ static void HookInternalCFNetworkTaskClasses(void) {
 @end
 
 // ============================================================================
-// 5. Точка входа при загрузке dylib
+// 6. Точка входа при загрузке dylib
 // ============================================================================
 
 __attribute__((constructor))
@@ -521,7 +584,12 @@ static void RebaseSnifferInit(void) {
                       @selector(rebase_resume),
                       NO);
 
+        SwizzleMethod([UIApplication class],
+                      @selector(openURL:options:completionHandler:),
+                      @selector(rebase_openURL:options:completionHandler:),
+                      NO);
+
         NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v5 initialized. Bundle: %@", bundleId]);
+        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v6 initialized. Bundle: %@", bundleId]);
     }
 }
