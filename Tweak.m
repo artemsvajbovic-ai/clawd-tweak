@@ -50,16 +50,17 @@ static void AppendTrafficLog(NSString *block) {
 static BOOL ShouldIgnoreURL(NSString *urlStr) {
     if (!urlStr) return NO;
     return [urlStr containsString:@"clickstream.sberbank.ru"] ||
-           [urlStr containsString:@"/api/televizor/"];
+           [urlStr containsString:@"/api/televizor/"] ||
+           [urlStr containsString:@"cdn.sberbank.ru/designcards/"];
 }
 
 static NSString *FormatBodyData(NSData *data) {
     if (!data || data.length == 0) return @"<empty>";
     NSString *utf8 = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (utf8) {
-        if (utf8.length > 16384) {
+        if (utf8.length > 32768) {
             return [NSString stringWithFormat:@"%@\n... [TRUNCATED %lu chars]",
-                    [utf8 substringToIndex:16384], (unsigned long)utf8.length];
+                    [utf8 substringToIndex:32768], (unsigned long)utf8.length];
         }
         return utf8;
     }
@@ -112,17 +113,18 @@ static void LogResponse(NSString *tag, NSURLResponse *response, NSURLRequest *or
 }
 
 // ============================================================================
-// 2. Буфер для делегатских задач и дефолтный SSL-делегат для nil-сессий
+// 2. Буфер для задач (по указателю задачи) + дедупликация логов ответа
 // ============================================================================
 
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBuffers;
+static NSMutableSet<NSString *> *gLoggedResponses;
 static dispatch_queue_t gBufferQueue;
 
-static NSString *TaskKey(NSURLSessionTask *task) {
-    return [NSString stringWithFormat:@"%p_%lu", (void *)task, (unsigned long)task.taskIdentifier];
+static NSString *TaskKey(id task) {
+    return [NSString stringWithFormat:@"%p", (void *)task];
 }
 
-static void BufferAppendData(NSURLSessionTask *task, NSData *chunk) {
+static void BufferAppendData(id task, NSData *chunk) {
     if (!task || !chunk.length) return;
     NSString *key = TaskKey(task);
     dispatch_sync(gBufferQueue, ^{
@@ -135,16 +137,30 @@ static void BufferAppendData(NSURLSessionTask *task, NSData *chunk) {
     });
 }
 
-static NSData *BufferPopData(NSURLSessionTask *task) {
-    if (!task) return nil;
+static NSData *BufferPopDataOnce(id task, BOOL *alreadyLogged) {
+    if (!task) {
+        if (alreadyLogged) *alreadyLogged = YES;
+        return nil;
+    }
     NSString *key = TaskKey(task);
     __block NSData *result = nil;
+    __block BOOL seen = NO;
     dispatch_sync(gBufferQueue, ^{
-        result = [gTaskBuffers[key] copy];
-        [gTaskBuffers removeObjectForKey:key];
+        if ([gLoggedResponses containsObject:key]) {
+            seen = YES;
+        } else {
+            [gLoggedResponses addObject:key];
+            result = [gTaskBuffers[key] copy];
+            [gTaskBuffers removeObjectForKey:key];
+        }
     });
+    if (alreadyLogged) *alreadyLogged = seen;
     return result;
 }
+
+// ============================================================================
+// 3. SSL-делегат для пробития TLS-пининга (без линковки Security.framework)
+// ============================================================================
 
 static id CreateCredentialForTrust(SecTrustRef trust) {
     if (!trust) return nil;
@@ -156,7 +172,6 @@ static id CreateCredentialForTrust(SecTrustRef trust) {
     return nil;
 }
 
-// Делегат-заглушка для сессий, созданных без делегата (sharedSession и sessionWithConfiguration:)
 @interface RebaseFallbackDelegate : NSObject <NSURLSessionDelegate, NSURLSessionTaskDelegate>
 + (instancetype)shared;
 @end
@@ -205,10 +220,6 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 }
 
 @end
-
-// ============================================================================
-// 3. Свизлинг кастомных делегатов приложения
-// ============================================================================
 
 static void HookDelegateClass(Class delegateClass) {
     if (!delegateClass || delegateClass == [RebaseFallbackDelegate class]) return;
@@ -275,9 +286,12 @@ static void HookDelegateClass(Class delegateClass) {
     IMP origCompleteIMP = origCompleteMethod ? method_getImplementation(origCompleteMethod) : NULL;
 
     IMP hookedCompleteIMP = imp_implementationWithBlock(^(id self, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
-        NSData *fullBody = BufferPopData(task);
-        NSURLRequest *req = task.currentRequest ?: task.originalRequest;
-        LogResponse(@"DELEGATE", task.response, req, fullBody, error);
+        BOOL seen = NO;
+        NSData *fullBody = BufferPopDataOnce(task, &seen);
+        if (!seen) {
+            NSURLRequest *req = task.currentRequest ?: task.originalRequest;
+            LogResponse(@"DELEGATE", task.response, req, fullBody, error);
+        }
         if (origCompleteIMP) {
             ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *))origCompleteIMP)(self, didCompleteSel, session, task, error);
         }
@@ -286,10 +300,11 @@ static void HookDelegateClass(Class delegateClass) {
 }
 
 // ============================================================================
-// 4. Свизлинг NSURLSession (включая sharedSession и sessionWithConfiguration:)
+// 4. Свизлинг NSURLSession и внутренних колбэков __NSCFLocalDataTask
 // ============================================================================
 
 static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMethod) {
+    if (!cls) return;
     Class targetCls = isClassMethod ? object_getClass(cls) : cls;
     Method origMethod = class_getInstanceMethod(targetCls, origSel);
     Method swizMethod = class_getInstanceMethod(targetCls, swizSel);
@@ -299,6 +314,48 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
         class_replaceMethod(targetCls, swizSel, method_getImplementation(origMethod), method_getTypeEncoding(origMethod));
     } else {
         method_exchangeImplementations(origMethod, swizMethod);
+    }
+}
+
+static void HookInternalCFNetworkTaskClasses(void) {
+    NSArray<NSString *> *classNames = @[
+        @"__NSCFLocalDataTask",
+        @"__NSCFLocalSessionTask",
+        @"__NSCFURLSessionTask"
+    ];
+
+    SEL onQueueDataSel = NSSelectorFromString(@"_onqueue_didReceiveData:");
+    SEL onQueueFinishSel = NSSelectorFromString(@"_onqueue_didFinishWithError:");
+
+    for (NSString *clsName in classNames) {
+        Class cls = NSClassFromString(clsName);
+        if (!cls) continue;
+
+        Method mData = class_getInstanceMethod(cls, onQueueDataSel);
+        if (mData) {
+            IMP origDataIMP = method_getImplementation(mData);
+            IMP newDataIMP = imp_implementationWithBlock(^(id self, NSData *data) {
+                BufferAppendData(self, data);
+                ((void (*)(id, SEL, NSData *))origDataIMP)(self, onQueueDataSel, data);
+            });
+            method_setImplementation(mData, newDataIMP);
+        }
+
+        Method mFinish = class_getInstanceMethod(cls, onQueueFinishSel);
+        if (mFinish) {
+            IMP origFinishIMP = method_getImplementation(mFinish);
+            IMP newFinishIMP = imp_implementationWithBlock(^(id self, NSError *error) {
+                BOOL seen = NO;
+                NSData *fullBody = BufferPopDataOnce(self, &seen);
+                if (!seen && [self isKindOfClass:[NSURLSessionTask class]]) {
+                    NSURLSessionTask *task = (NSURLSessionTask *)self;
+                    NSURLRequest *req = task.currentRequest ?: task.originalRequest;
+                    LogResponse(@"TASK-RESP", task.response, req, fullBody, error);
+                }
+                ((void (*)(id, SEL, NSError *))origFinishIMP)(self, onQueueFinishSel, error);
+            });
+            method_setImplementation(mFinish, newFinishIMP);
+        }
     }
 }
 
@@ -424,7 +481,10 @@ __attribute__((constructor))
 static void RebaseSnifferInit(void) {
     @autoreleasepool {
         gTaskBuffers = [NSMutableDictionary dictionary];
+        gLoggedResponses = [NSMutableSet set];
         gBufferQueue = dispatch_queue_create("com.rebase.traffic.buffers", DISPATCH_QUEUE_SERIAL);
+
+        HookInternalCFNetworkTaskClasses();
 
         Class sessionCls = [NSURLSession class];
         SwizzleMethod(sessionCls,
@@ -462,6 +522,6 @@ static void RebaseSnifferInit(void) {
                       NO);
 
         NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v4 initialized. Bundle: %@", bundleId]);
+        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v5 initialized. Bundle: %@", bundleId]);
     }
 }
