@@ -3,6 +3,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+// Если в проекте есть fishhook.h, раскомментируйте строку ниже:
+// #import "fishhook.h"
+
 static BOOL IsAllowedSberHost(NSString *host) {
     if (!host.length) return NO;
     NSString *lower = host.lowercaseString;
@@ -10,9 +13,9 @@ static BOOL IsAllowedSberHost(NSString *host) {
            [lower hasSuffix:@".sberbank.ru"];
 }
 
-#pragma mark - 1. Fallback-делегат (если у NSURLSession delegate == nil)
+#pragma mark - 1. Fallback-делегат (для сессий с delegate == nil)
 
-@interface SberTLSFallbackDelegate : NSObject <NSURLSessionDelegate>
+@interface SberTLSFallbackDelegate : NSObject <NSURLSessionDelegate, NSURLSessionTaskDelegate, NSURLSessionDataDelegate, NSURLSessionDownloadDelegate>
 @end
 
 @implementation SberTLSFallbackDelegate
@@ -20,14 +23,25 @@ static BOOL IsAllowedSberHost(NSString *host) {
 - (void)URLSession:(NSURLSession *)session
 didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
  completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
-    
     NSURLProtectionSpace *space = challenge.protectionSpace;
     if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
         IsAllowedSberHost(space.host) &&
         space.serverTrust != NULL) {
-        
-        NSURLCredential *cred = [NSURLCredential credentialForTrust:space.serverTrust];
-        completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
+        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:space.serverTrust]);
+        return;
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
+    NSURLProtectionSpace *space = challenge.protectionSpace;
+    if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+        IsAllowedSberHost(space.host) &&
+        space.serverTrust != NULL) {
+        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:space.serverTrust]);
         return;
     }
     completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
@@ -37,7 +51,84 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 
 static SberTLSFallbackDelegate *gFallbackDelegate = nil;
 
-#pragma mark - 2. Перехват и инжект в существующий NSURLSessionDelegate
+#pragma mark - 2. Инжект в существующие классы делегатов
+
+static void PatchSelectorOnClass(Class cls, SEL sel, const char *typeEncoding, BOOL isTaskLevel) {
+    Method origMethod = class_getInstanceMethod(cls, sel);
+    
+    if (origMethod) {
+        IMP origIMP = method_getImplementation(origMethod);
+        const char *types = method_getTypeEncoding(origMethod);
+        
+        if (isTaskLevel) {
+            id block = ^(id selfObj, NSURLSession *session, NSURLSessionTask *task, NSURLAuthenticationChallenge *challenge,
+                         void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+                NSURLProtectionSpace *space = challenge.protectionSpace;
+                if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+                    IsAllowedSberHost(space.host) &&
+                    space.serverTrust != NULL) {
+                    if (completionHandler) {
+                        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:space.serverTrust]);
+                    }
+                    return;
+                }
+                ((void (*)(id, SEL, id, id, id, id))origIMP)(selfObj, sel, session, task, challenge, completionHandler);
+            };
+            class_replaceMethod(cls, sel, imp_implementationWithBlock(block), types);
+        } else {
+            id block = ^(id selfObj, NSURLSession *session, NSURLAuthenticationChallenge *challenge,
+                         void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+                NSURLProtectionSpace *space = challenge.protectionSpace;
+                if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+                    IsAllowedSberHost(space.host) &&
+                    space.serverTrust != NULL) {
+                    if (completionHandler) {
+                        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:space.serverTrust]);
+                    }
+                    return;
+                }
+                ((void (*)(id, SEL, id, id, id))origIMP)(selfObj, sel, session, challenge, completionHandler);
+            };
+            class_replaceMethod(cls, sel, imp_implementationWithBlock(block), types);
+        }
+    } else {
+        if (isTaskLevel) {
+            id block = ^(id selfObj, NSURLSession *session, NSURLSessionTask *task, NSURLAuthenticationChallenge *challenge,
+                         void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+                NSURLProtectionSpace *space = challenge.protectionSpace;
+                if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+                    IsAllowedSberHost(space.host) &&
+                    space.serverTrust != NULL) {
+                    if (completionHandler) {
+                        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:space.serverTrust]);
+                    }
+                    return;
+                }
+                if (completionHandler) {
+                    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+                }
+            };
+            class_addMethod(cls, sel, imp_implementationWithBlock(block), typeEncoding);
+        } else {
+            id block = ^(id selfObj, NSURLSession *session, NSURLAuthenticationChallenge *challenge,
+                         void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+                NSURLProtectionSpace *space = challenge.protectionSpace;
+                if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+                    IsAllowedSberHost(space.host) &&
+                    space.serverTrust != NULL) {
+                    if (completionHandler) {
+                        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:space.serverTrust]);
+                    }
+                    return;
+                }
+                if (completionHandler) {
+                    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+                }
+            };
+            class_addMethod(cls, sel, imp_implementationWithBlock(block), typeEncoding);
+        }
+    }
+}
 
 static void InjectChallengeHandlerIntoDelegateClass(Class cls) {
     if (!cls) return;
@@ -54,58 +145,11 @@ static void InjectChallengeHandlerIntoDelegateClass(Class cls) {
         [patchedClasses addObject:className];
     }
     
-    SEL sel = @selector(URLSession:didReceiveChallenge:completionHandler:);
-    Method origMethod = class_getInstanceMethod(cls, sel);
-    
-    if (origMethod) {
-        // У делегата уже есть свой didReceiveChallenge — оборачиваем его
-        IMP origIMP = method_getImplementation(origMethod);
-        const char *types = method_getTypeEncoding(origMethod);
-        
-        id block = ^(id selfObj, NSURLSession *session, NSURLAuthenticationChallenge *challenge,
-                     void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
-            NSURLProtectionSpace *space = challenge.protectionSpace;
-            if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
-                IsAllowedSberHost(space.host) &&
-                space.serverTrust != NULL) {
-                
-                NSURLCredential *cred = [NSURLCredential credentialForTrust:space.serverTrust];
-                if (completionHandler) {
-                    completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
-                }
-                return;
-            }
-            
-            // Для всех остальных хостов вызываем оригинальную реализацию
-            ((void (*)(id, SEL, id, id, id))origIMP)(selfObj, sel, session, challenge, completionHandler);
-        };
-        
-        class_replaceMethod(cls, sel, imp_implementationWithBlock(block), types);
-    } else {
-        // У делегата метода нет — добавляем свой
-        id block = ^(id selfObj, NSURLSession *session, NSURLAuthenticationChallenge *challenge,
-                     void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
-            NSURLProtectionSpace *space = challenge.protectionSpace;
-            if ([space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
-                IsAllowedSberHost(space.host) &&
-                space.serverTrust != NULL) {
-                
-                NSURLCredential *cred = [NSURLCredential credentialForTrust:space.serverTrust];
-                if (completionHandler) {
-                    completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
-                }
-                return;
-            }
-            if (completionHandler) {
-                completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
-            }
-        };
-        
-        class_addMethod(cls, sel, imp_implementationWithBlock(block), "v@:@@@?");
-    }
+    PatchSelectorOnClass(cls, @selector(URLSession:didReceiveChallenge:completionHandler:), "v@:@@@?", NO);
+    PatchSelectorOnClass(cls, @selector(URLSession:task:didReceiveChallenge:completionHandler:), "v@:@@@@?", YES);
 }
 
-#pragma mark - 3. Swizzling NSURLSession фабрик
+#pragma mark - 3. Swizzling NSURLSession
 
 static IMP orig_sessionWithConfigDelegateQueue = NULL;
 
@@ -116,36 +160,34 @@ static NSURLSession *hook_sessionWithConfigDelegateQueue(id self, SEL _cmd,
     if (delegate) {
         InjectChallengeHandlerIntoDelegateClass(object_getClass(delegate));
     } else {
-        // Если сессия создаётся без делегата, подставляем наш fallback-делегат
         delegate = gFallbackDelegate;
     }
-    
-    return ((NSURLSession *(*)(id, SEL, id, id, id))orig_sessionWithConfigDelegateQueue)(
-        self, _cmd, config, delegate, queue
-    );
+    return ((NSURLSession *(*)(id, SEL, id, id, id))orig_sessionWithConfigDelegateQueue)(self, _cmd, config, delegate, queue);
 }
 
-#pragma mark - 4. Инициализация при загрузке dylib
+#pragma mark - 4. Инициализация
 
 __attribute__((constructor))
 static void InitSberCDNTLSBypass(void) {
     gFallbackDelegate = [SberTLSFallbackDelegate new];
     
-    // 1. Патчим [NSURLSession sharedSession], если он уже существует
+    // Патчим внутренние классы URLSession для sharedSession и Swift async/await
+    const char *internalClasses[] = {
+        "__NSURLSessionLocal",
+        "__NSCFURLLocalSessionConnection",
+        "_NSURLSessionDataTaskDelegate",
+        NULL
+    };
+    for (int i = 0; internalClasses[i] != NULL; i++) {
+        Class c = objc_getClass(internalClasses[i]);
+        if (c) InjectChallengeHandlerIntoDelegateClass(c);
+    }
+    
     NSURLSession *shared = [NSURLSession sharedSession];
     if (shared.delegate) {
         InjectChallengeHandlerIntoDelegateClass(object_getClass(shared.delegate));
-    } else {
-        // У системного __NSURLSessionLocal свойство delegate readonly,
-        // поэтому дополнительно патчим внутренний класс __NSURLSessionLocal, если он есть
-        Class localSessionCls = objc_getClass("__NSURLSessionLocal");
-        if (localSessionCls) {
-            InjectChallengeHandlerIntoDelegateClass(localSessionCls);
-        }
     }
     
-    // 2. Свиззлим +[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]
-    // (метод +[NSURLSession sessionWithConfiguration:] внутри вызывает его же с delegate:nil)
     Class metaCls = object_getClass([NSURLSession class]);
     SEL factorySel = @selector(sessionWithConfiguration:delegate:delegateQueue:);
     Method factoryMethod = class_getClassMethod([NSURLSession class], factorySel);
@@ -157,6 +199,4 @@ static void InitSberCDNTLSBypass(void) {
                             (IMP)hook_sessionWithConfigDelegateQueue,
                             method_getTypeEncoding(factoryMethod));
     }
-    
-    NSLog(@"[ClawdAI_Bypass] TLS bypass enabled for *.sberbank.ru");
 }
