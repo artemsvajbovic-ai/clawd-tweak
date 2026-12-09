@@ -4,6 +4,54 @@
 #import <objc/message.h>
 
 // ============================================================================
+// 0. Конфигурация подмены стиля карты
+// ============================================================================
+
+// Целевой стиль из ресурсов VzhuhBluePaySDK.framework ("business" или "accent")
+static NSString * const kTargetCardStyle = @"business";
+
+static NSData *PatchCardStyleData(NSData *originalData, NSString *urlStr) {
+    if (!originalData || originalData.length == 0) return originalData;
+    if (urlStr && ([urlStr containsString:@"clickstream.sberbank.ru"] || [urlStr containsString:@"/api/televizor/"])) {
+        return originalData;
+    }
+
+    NSString *body = [[NSString alloc] initWithData:originalData encoding:NSUTF8StringEncoding];
+    if (!body || ![body containsString:@"\"classic\""]) {
+        return originalData;
+    }
+
+    NSMutableString *patched = [body mutableCopy];
+    NSArray<NSString *> *patterns = @[
+        @"\"style\":\"classic\"",
+        @"\"style\": \"classic\"",
+        @"\"cardStyle\":\"classic\"",
+        @"\"cardStyle\": \"classic\"",
+        @"\"styleCode\":\"classic\"",
+        @"\"styleCode\": \"classic\"",
+        @"\"design\":\"classic\"",
+        @"\"design\": \"classic\"",
+        @"\"designCode\":\"classic\"",
+        @"\"designCode\": \"classic\""
+    ];
+
+    NSUInteger replacements = 0;
+    for (NSString *pat in patterns) {
+        NSString *rep = [pat stringByReplacingOccurrencesOfString:@"\"classic\""
+                                                      withString:[NSString stringWithFormat:@"\"%@\"", kTargetCardStyle]];
+        replacements += [patched replaceOccurrencesOfString:pat
+                                               withString:rep
+                                                  options:0
+                                                    range:NSMakeRange(0, patched.length)];
+    }
+
+    if (replacements > 0) {
+        return [patched dataUsingEncoding:NSUTF8StringEncoding] ?: originalData;
+    }
+    return originalData;
+}
+
+// ============================================================================
 // 1. Потокобезопасный логгер в Documents/traffic_dump.txt
 // ============================================================================
 
@@ -132,7 +180,6 @@ static void BufferAppendAnyData(id task, id rawData) {
     if ([rawData isKindOfClass:[NSData class]]) {
         chunk = (NSData *)rawData;
     } else {
-        // dispatch_data_t в iOS поддерживает dispatch_data_apply
         dispatch_data_t ddata = (dispatch_data_t)rawData;
         size_t total = dispatch_data_get_size(ddata);
         if (total > 0) {
@@ -183,7 +230,7 @@ static NSData *BufferPopDataOnce(id task, BOOL *alreadyLogged) {
 }
 
 // ============================================================================
-// 3. SSL-делегат для пробития TLS-пининга
+// 3. SSL-делегат для пробития TLS-пининга и патча чанков делегата
 // ============================================================================
 
 static id CreateCredentialForTrust(SecTrustRef trust) {
@@ -298,9 +345,11 @@ static void HookDelegateClass(Class delegateClass) {
     IMP origReceiveIMP = origReceiveMethod ? method_getImplementation(origReceiveMethod) : NULL;
 
     IMP hookedReceiveIMP = imp_implementationWithBlock(^(id self, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
-        BufferAppendAnyData(dataTask, data);
+        NSString *urlStr = dataTask.response.URL.absoluteString ?: dataTask.currentRequest.URL.absoluteString;
+        NSData *patchedData = PatchCardStyleData(data, urlStr);
+        BufferAppendAnyData(dataTask, patchedData);
         if (origReceiveIMP) {
-            ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origReceiveIMP)(self, didReceiveDataSel, session, dataTask, data);
+            ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origReceiveIMP)(self, didReceiveDataSel, session, dataTask, patchedData);
         }
     });
     class_replaceMethod(delegateClass, didReceiveDataSel, hookedReceiveIMP, "v@:@@@");
@@ -324,7 +373,7 @@ static void HookDelegateClass(Class delegateClass) {
 }
 
 // ============================================================================
-// 4. Свизлинг внутренних колбэков CFNetwork (все варианты сигнатур iOS 17-27)
+// 4. Свизлинг внутренних колбэков CFNetwork
 // ============================================================================
 
 static void HookInternalCFNetworkTaskClasses(void) {
@@ -482,8 +531,10 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
 
     LogRequest(@"DATA-BLOCK", request, nil);
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        LogResponse(@"DATA-BLOCK", response, request, data, error);
-        completionHandler(data, response, error);
+        NSString *urlStr = response.URL.absoluteString ?: request.URL.absoluteString;
+        NSData *patchedData = PatchCardStyleData(data, urlStr);
+        LogResponse(@"DATA-BLOCK", response, request, patchedData, error);
+        completionHandler(patchedData, response, error);
     };
     return [self rebase_dataTaskWithRequest:request completionHandler:wrapped];
 }
@@ -497,8 +548,10 @@ static void SwizzleMethod(Class cls, SEL origSel, SEL swizSel, BOOL isClassMetho
         return [self rebase_uploadTaskWithRequest:request fromData:bodyData completionHandler:nil];
     }
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        LogResponse(@"UPLOAD-BLOCK", response, request, data, error);
-        completionHandler(data, response, error);
+        NSString *urlStr = response.URL.absoluteString ?: request.URL.absoluteString;
+        NSData *patchedData = PatchCardStyleData(data, urlStr);
+        LogResponse(@"UPLOAD-BLOCK", response, request, patchedData, error);
+        completionHandler(patchedData, response, error);
     };
     return [self rebase_uploadTaskWithRequest:request fromData:bodyData completionHandler:wrapped];
 }
@@ -590,6 +643,6 @@ static void RebaseSnifferInit(void) {
                       NO);
 
         NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
-        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v6 initialized. Bundle: %@", bundleId]);
+        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib v7 initialized (target style: %@). Bundle: %@", kTargetCardStyle, bundleId]);
     }
 }
